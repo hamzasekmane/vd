@@ -380,6 +380,10 @@ struct SZone
    double   snapTech;
    int      snapRegime;
    int      snapSess;
+   int      sweepLvCode;   // which pool the confirmed sweep liquidated
+   bool     induce;        // an internal pool sits inside the zone: price is drawn here first
+   double   inducePx;
+   bool     stopRun;       // external liquidity swept and reclaimed
    double   momD;          // momentum change of the touch bar vs the recent mean, signed for this zone
    int      momCls;        // data class of the momentum source (DQ_*)
    bool     failCont;      // the leg INTO this zone lost momentum after touching it
@@ -402,6 +406,7 @@ struct SLevel
    int    firstBeyond;
    int    lastEvent;
    bool   active;
+   int    scope;        // 0 = external pool, 1 = internal pool
 };
 struct SSweep
 {
@@ -639,6 +644,17 @@ bool IsKill(const datetime t)
 // contiguous prefix is appended instead and the remainder is retried on the
 // next tick. A weekend/session gap can only ever sit at the chunk boundary,
 // so a normal Monday morning is never rejected.
+// v7 phase 2: every pool the engine already tracks is either EXTERNAL (the
+// swings/states that define the dealing range and time extremes: BSL, SSL,
+// PDH/PDL, PWH/PWL, ASH/ASL) or INTERNAL (equal highs/lows resting between
+// them). No new computation - the tag follows the level code that SetLevel()
+// already stores.
+bool LevelExternal(const int code)
+{
+   return (code==LV_BSL || code==LV_SSL || code==LV_PDH || code==LV_PDL ||
+           code==LV_PWH || code==LV_PWL || code==LV_ASH || code==LV_ASL);
+}
+string LevelScopeName(const int scope) { return (scope==1)?"internal":"external"; }
 int ContiguousCount(const MqlRates &a[],const int n,const int ps)
 {
    if(n<=0) return 0;
@@ -767,6 +783,7 @@ void ZoneInit(SZone &q)
    q.apprKnown=false; q.apprImp=false; q.apprExh=false; q.apprVel=0.0; q.apprEff=0.0;
    q.sweepLink=0; q.linkBar=-1; q.faLink=false; q.cProf=false;
    q.snapTech=0.0; q.snapRegime=0; q.snapSess=0;
+   q.sweepLvCode=0; q.induce=false; q.inducePx=0.0; q.stopRun=false;
    q.momD=-9.0; q.momCls=DQ_E; q.failCont=false;
    for(int k=0;k<GP_NG;k++) q.g[k]=-1.0;
    q.overall=0.0; q.tech=0.0; q.conf=0; q.dq=DQ_A; q.missing=0; q.flowClass=DQ_E;
@@ -982,6 +999,7 @@ public:
          if(lv[k].code!=code) continue;
          if(MathAbs(lv[k].price-price)<_Point*0.5) { lv[k].active=true; return; }
          lv[k].price=price; lv[k].dir=dir; lv[k].fromBar=fromBar;
+         lv[k].scope=LevelExternal(code)?0:1;
          lv[k].state=0; lv[k].beyond=0; lv[k].firstBeyond=-1; lv[k].lastEvent=-1;
          lv[k].active=true;
          return;
@@ -989,6 +1007,7 @@ public:
       if(nlv>=GP_MAX_LEVELS) return;
       ArrayResize(lv,nlv+1,16);
       lv[nlv].code=code; lv[nlv].price=price; lv[nlv].dir=dir; lv[nlv].fromBar=fromBar;
+      lv[nlv].scope=LevelExternal(code)?0:1;
       lv[nlv].state=0; lv[nlv].beyond=0; lv[nlv].firstBeyond=-1; lv[nlv].lastEvent=-1;
       lv[nlv].active=true;
       nlv++;
@@ -1025,7 +1044,7 @@ public:
       {
          if(z[k].dead || z[k].dir!=s.dir || z[k].bornBar>ref) continue;
          if(!NearSweep(z[k],s,tol)) continue;
-         if(level>z[k].sweepLink) { z[k].sweepLink=level; z[k].linkBar=ref; }
+         if(level>z[k].sweepLink) { z[k].sweepLink=level; z[k].linkBar=ref; z[k].sweepLvCode=s.lvCode; }
       }
    }
    void LinkNewZone(SZone &q)
@@ -1037,7 +1056,7 @@ public:
          if(q.bornBar>ref || ref-q.bornBar>InpSweepRecency) continue;
          if(!NearSweep(q,sw[k],0.3*sw[k].atrAt)) continue;
          int lvl=(sw[k].state==1)?2:1;
-         if(lvl>q.sweepLink) { q.sweepLink=lvl; q.linkBar=ref; }
+         if(lvl>q.sweepLink) { q.sweepLink=lvl; q.linkBar=ref; q.sweepLvCode=sw[k].lvCode; }
       }
    }
    void Kill(SZone &q,const int st,const int i) { q.state=st; q.dead=true; q.deadBar=i; }
@@ -1542,11 +1561,22 @@ public:
       if(q.sweepLink==2) l+=0.45; else if(q.sweepLink==1) l+=0.20;
       if(q.structSweep) l+=0.10;
       if(q.faLink) l+=0.15;
+      q.induce=false; q.inducePx=0.0;
       for(int k=0;k<nlv;k++)
       {
          if(!lv[k].active || lv[k].state!=0 || lv[k].dir!=q.dir) continue;
-         if(lv[k].price>=q.bot-0.3*a && lv[k].price<=q.top+0.3*a) { l+=0.15; break; }
+         if(lv[k].price>=q.bot-0.3*a && lv[k].price<=q.top+0.3*a)
+         {
+            l+=0.15;
+            // the same 0.3 ATR tolerance that already scored this pool now also
+            // records WHICH kind it is: an internal pool sitting on the zone is
+            // inducement - it is what pulls price in before the real move.
+            if(lv[k].scope==1 && !q.induce) { q.induce=true; q.inducePx=lv[k].price; }
+         }
       }
+      // a confirmed sweep of EXTERNAL liquidity that was then reclaimed is the
+      // stop-run / liquidity-grab pattern; on an internal pool it is inducement.
+      q.stopRun=(q.sweepLink==2 && q.sweepLvCode>0 && LevelExternal(q.sweepLvCode));
       q.cProf=false;
       if(useProfile && hasProf)
       {
@@ -5031,6 +5061,43 @@ string PickNeed(const SPick &p)
 // v7 phase 1: momentum change and failed continuation of the picked zone.
 // Empty string when the chart timeframe cannot measure flow (DQ_E), so the row
 // never claims evidence it does not have.
+// v7 phase 2: one line that answers "where is the liquidity and which kind".
+// Counts only pools that are alive and not yet taken, inside InpMapRangeAtr.
+string LiquidityLine()
+{
+   int n0=g_eng[0].n;
+   if(n0<2) return "";
+   int i=n0-1;
+   double a=g_eng[0].atr[i];
+   if(a<=0.0) a=_Point;
+   double px=SymbolInfoDouble(_Symbol,SYMBOL_BID);
+   if(px<=0.0) px=g_eng[0].r[i].close;
+   double rng=InpMapRangeAtr*a;
+   int extC=0,intC=0;
+   double up=0.0,dn=0.0;
+   for(int k=0;k<g_eng[0].nlv;k++)
+   {
+      if(!g_eng[0].lv[k].active || g_eng[0].lv[k].state!=0) continue;
+      double p=g_eng[0].lv[k].price;
+      if(MathAbs(p-px)>rng) continue;
+      if(g_eng[0].lv[k].scope==1) intC++; else extC++;
+      if(p>px && (up<=0.0 || p<up)) up=p;
+      if(p<px && (dn<=0.0 || p>dn)) dn=p;
+   }
+   string s=StringFormat("LIQ ext %d int %d | next above %s below %s",
+                         extC,intC,(up>0.0)?Pz(up):"-",(dn>0.0)?Pz(dn):"-");
+   if(g_focusEng>=0 && g_pickCount[g_focusEng]>0)
+   {
+      SPick p=g_pick[g_focusEng*CP_SLOTS];
+      if(p.k>=0 && p.k<g_eng[p.eng].nz)
+      {
+         SZone z=g_eng[p.eng].z[p.k];
+         if(z.induce)  s+=StringFormat(" | induce %s",Pz(z.inducePx));
+         if(z.stopRun) s+=" | stop-run";
+      }
+   }
+   return s;
+}
 string PickMomentum(const SPick &p)
 {
    if(p.eng<0 || p.eng>=GP_ENG) return "";
@@ -5046,6 +5113,12 @@ string PickTip(const SPick &p)
    double rn=0.0,ra=0.0; bool ok=false;
    string pat=PickPattern(p,rn,ra,ok);
    string mom=PickMomentum(p);
+   if(p.eng>=0 && p.eng<GP_ENG && p.k>=0 && p.k<g_eng[p.eng].nz)
+   {
+      SZone zq=g_eng[p.eng].z[p.k];
+      if(zq.induce)  mom+=(StringLen(mom)>0)?" induce":"induce";
+      if(zq.stopRun) mom+=(StringLen(mom)>0)?" stop-run":"stop-run";
+   }
    return StringFormat("%s %s #%d | %s-%s | P %.0f | %s | touches %d continuation %d | dist %.1f ATR | twins %d | pattern %s rej %.2f%s",
                        TfName(g_eng[p.eng].tf),(p.dir>0)?"DEMAND":"SUPPLY",p.rank,
                        Pz(p.bot),Pz(p.top),p.prob,StateShort(p.state),p.touches,p.reactions,
@@ -5449,6 +5522,8 @@ void RenderCleanPanel()
    CleanRow(ln,StringFormat("BIAS %s %+.2f | regime %s | flow %s | macro %s | news %s",
             PadR(bias,7),g_biasVal,RegimeName(g_eng[0].regime),DqName(g_eng[0].flowClassNow),
             g_fundAvail?"B":"-",g_newsWindow?"BLOCK":"clear"),CP_TXT);
+   string liqTxt=LiquidityLine();
+   if(StringLen(liqTxt)>0) CleanRow(ln,liqTxt,CP_DIM);
    if(g_focusEng>=0)
    {
       int fe=g_focusEng;
