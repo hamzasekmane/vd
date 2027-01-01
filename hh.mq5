@@ -167,6 +167,7 @@ input double InpImpulseVel    = 0.35;
 input double InpImpulseEff    = 0.60;
 input double InpReactAtr      = 1.0;
 input int    InpReactWindow   = 6;
+input double InpPatWeight     = 0.25;   // Weight of the closed-bar candle pattern inside the rejection quality (0 = off)
 input int    InpAbsorbBars    = 6;
 input double InpAbsorbVol     = 1.2;
 input double InpAbsorbRange   = 0.70;
@@ -1340,6 +1341,54 @@ public:
       q.apprExh=Exhaust(endIdx,q.dir);
       q.apprKnown=true;
    }
+   //--- price action at a zone touch -------------------------------+
+   // Same vocabulary as CTrendEntry::Trigger (ENGULF / PIN / DISPLACEMENT)
+   // so both engines name the same candle the same way. Closed bars only:
+   // the engine feeds OnBar() from AppendBar()/SyncNew().
+   string PatternName(const SZone &q,const int i)
+   {
+      if(i<2) return "";
+      double hi=r[i].high, lo=r[i].low, op=r[i].open, cl=r[i].close;
+      double range=hi-lo;
+      if(range<=0.0) return "";
+      int d=q.dir;
+      double body=d*(cl-op);
+      if(body<=0.0) return "";                        // the candle must go the zone's way
+      double po=r[i-1].open, pc=r[i-1].close;
+      if(d*(pc-po)<0.0 && d*(cl-po)>0.0 && d*(op-pc)<=_Point*5) return "ENGULF";
+      double wick=(d>0)?(MathMin(op,cl)-lo):(hi-MathMax(op,cl));
+      if(wick/range>=0.5) return "PIN";
+      double a=atr[i];
+      if(a>0.0 && body>=InpMinDispAtr*a) return "DISPLACEMENT";
+      return "";
+   }
+   // 0..1 pattern evidence *for this zone*. Graded exactly like a trader reads
+   // it: closing beyond the far edge of the zone is full acceptance, closing
+   // back inside the zone is partial, closing on the wrong side is nothing.
+   // PIN is deliberately absent here - the wick is already the 0.5-weighted
+   // term of RejectionQ(), and counting it twice would double-count it.
+   double PatternScore(const SZone &q,const int i)
+   {
+      if(i<2) return 0.0;
+      double range=r[i].high-r[i].low;
+      if(range<=0.0) return 0.0;
+      int d=q.dir;
+      double s=0.0;
+      if(d>0)
+      {
+         if(r[i].close>q.top)      s+=0.70;           // closed beyond demand: accepted
+         else if(r[i].close>q.bot) s+=0.35;           // closed back inside demand
+      }
+      else
+      {
+         if(r[i].close<q.bot)      s+=0.70;           // closed beyond supply: accepted
+         else if(r[i].close<q.top) s+=0.35;           // closed back inside supply
+      }
+      string pat=PatternName(q,i);
+      if(pat=="ENGULF")           s+=0.30;
+      else if(pat=="DISPLACEMENT") s+=0.15;
+      return Bound(s,0.0,1.0);
+   }
    double RejectionQ(const SZone &q,const int i)
    {
       double range=r[i].high-r[i].low;
@@ -1348,7 +1397,11 @@ public:
       if(q.dir>0) { wick=MathMin(r[i].open,r[i].close)-r[i].low; loc=(r[i].close-r[i].low)/range; }
       else        { wick=r[i].high-MathMax(r[i].open,r[i].close); loc=(r[i].high-r[i].close)/range; }
       double body=(q.dir*(r[i].close-r[i].open)>0.0)?1.0:0.0;
-      return 0.5*Bound(wick/range,0.0,1.0)+0.35*Bound((loc-0.5)*2.0,0.0,1.0)+0.15*body;
+      double base=0.5*Bound(wick/range,0.0,1.0)+0.35*Bound((loc-0.5)*2.0,0.0,1.0)+0.15*body;
+      if(InpPatWeight<=0.0) return base;               // InpPatWeight=0 restores the old measure
+      // Evidence is additive, never diluting: a candle with a strong rejection
+      // wick must not lose points for failing to match the pattern vocabulary.
+      return Bound(base+InpPatWeight*PatternScore(q,i),0.0,1.0);
    }
    double Absorption(const int i,const int dir,const double top,const double bot)
    {
@@ -1822,9 +1875,20 @@ void UpdateFundamentals(const datetime now)
 {
    double wsum=0.0,bsum=0.0;
    string txt="";
-   if(!InpUsdMacro) txt="Macro OFF";
-   else if(MQLInfoInteger(MQL_TESTER)!=0) txt="Macro disabled in tester";
-   else if(!g_usdOK) txt=StringFormat("Calendar N/A (%d)",g_usdErr);
+   if(!InpUsdMacro)
+   {
+      // Macro OFF means the whole fundamental group is off. The DXY/yield
+      // proxies used to keep feeding g_fundBias while the panel printed
+      // "Macro OFF", i.e. a hidden input that still moved the score.
+      g_fundAvail=false; g_fundBias=0.0; g_fundTxt="Macro OFF";
+      return;
+   }
+   if(MQLInfoInteger(MQL_TESTER)!=0)
+   {
+      g_fundAvail=false; g_fundBias=0.0; g_fundTxt="Macro disabled in tester";
+      return;
+   }
+   if(!g_usdOK) txt=StringFormat("Calendar N/A (%d)",g_usdErr);
    else if(g_usdPartial) txt="Calendar partial";
    else if(g_usdPrint==0) txt="Calendar: no recent high-impact release";
    else
@@ -4501,15 +4565,26 @@ void CleanMetrics()
    g_cpCharW=0.0;
    if(InpCleanCharW>0.0)
    {
-      g_cpCharW=InpCleanCharW;
+      g_cpCharW=Bound(InpCleanCharW,2.0,40.0);
       return;
    }
+   // OBJ_LABEL draws FONTSIZE in points; Consolas advances ~0.55 em, which is
+   // ~0.73 x the size in device pixels at 96 dpi. TextGetSize() would be exact
+   // but its result depends on the TextSetFont unit convention (1/10 point vs
+   // pixel), and a wrong convention made the measured advance ~7x too wide:
+   // the panel then thought it had 25 characters when it had 150. The measured
+   // value is only accepted inside a sane band, otherwise the estimate is used.
+   double est=Bound(0.78*(double)InpCleanFont,3.0,26.0);
    if(TextSetFont("Consolas",10*InpCleanFont,0,0))
    {
       uint w=0,h=0;
-      if(TextGetSize("MMMMMMMMMMMMMMMMMMMM",w,h) && w>0) g_cpCharW=(double)w/20.0;
+      if(TextGetSize("MMMMMMMMMMMMMMMMMMMM",w,h) && w>0)
+      {
+         double m=(double)w/20.0;
+         if(m>=0.5*est && m<=2.0*est) { g_cpCharW=m; return; }
+      }
    }
-   if(g_cpCharW<=0.0) g_cpCharW=(double)InpCleanFont*0.90;
+   g_cpCharW=est;
 }
 //--- text measurement and fitting ------------------------------------+
 // OBJ_LABEL does not wrap: a row wider than the panel is cut by the
@@ -4518,8 +4593,8 @@ void CleanMetrics()
 // and shortened to the available pixel budget before they are stored.
 int CleanTextPx(const string s)
 {
-   uint w=0,h=0;
-   if(TextGetSize(s,w,h) && w>0) return (int)w;
+   // one convention for panel rows, rail chips and the background: the char
+   // advance calibrated in CleanMetrics(), never a second font measurement
    return (int)MathRound((double)StringLen(s)*g_cpCharW);
 }
 string CleanFit(const string s,const int maxPx)
@@ -4808,12 +4883,62 @@ int PriceToY(const double price)
    if(!ChartTimePriceToXY(0,0,g_eng[0].r[n-1].time,price,x,y)) return -1;
    return y;
 }
+// Most recent closed bar that traded inside the picked zone, and its pattern.
+// This is what the panel shows as evidence: the pattern is the same one that
+// RejectionQ() blends into the behaviour score, so what you read is what the
+// engine used.
+string PickPattern(const SPick &p,double &rejNow,double &rejAvg,bool &sideOK)
+{
+   rejNow=0.0; rejAvg=0.0; sideOK=false;
+   if(p.eng<0 || p.eng>=GP_ENG) return "";
+   if(p.k<0 || p.k>=g_eng[p.eng].nz) return "";
+   SZone z=g_eng[p.eng].z[p.k];            // copy: no local object references
+   if(z.rejCnt>0) rejAvg=z.rejSum/(double)z.rejCnt;
+   int n=g_eng[p.eng].n;
+   for(int i=n-1;i>=0 && (n-i)<=60;i--)
+   {
+      if(g_eng[p.eng].r[i].low<=z.top && g_eng[p.eng].r[i].high>=z.bot)
+      {
+         rejNow=g_eng[p.eng].RejectionQ(z,i);
+         double edge=(z.dir>0)?z.top:z.bot;
+         sideOK=(z.dir>0)?(g_eng[p.eng].r[i].close>edge):(g_eng[p.eng].r[i].close<edge);
+         string nm=g_eng[p.eng].PatternName(z,i);
+         return (StringLen(nm)>0)?nm:"none";
+      }
+   }
+   return "";
+}
+// What the engine is still waiting for, in the engine's own terms: the
+// confirmation rule is IsConfirmed() (a favourable move of InpReactAtr x ATR
+// from the far edge inside InpReactWindow bars, or a confirmed sweep), and the
+// entry rule is the trend engine's closed-bar trigger. Nothing new is added
+// here - the line only says which of those already exists and which is missing.
+string PickNeed(const SPick &p)
+{
+   if(p.eng<0 || p.eng>=GP_ENG) return "";
+   if(p.k<0 || p.k>=g_eng[p.eng].nz) return "";
+   SZone z=g_eng[p.eng].z[p.k];
+   int i=g_eng[p.eng].n-1;
+   double a=g_eng[p.eng].atr[i];
+   if(a<=0.0) a=_Point;
+   bool conf=IsConfirmed(z,i);              // global helper, not a member
+   double edge=(z.dir>0)?z.top:z.bot;
+   double inval=(z.dir>0)?(z.bot-0.2*a):(z.top+0.2*a);
+   if(!conf)
+      return StringFormat("wait: %s %s by %.1f ATR within %d bars, or a confirmed sweep | invalid %s",
+                          (z.dir>0)?"close above":"close below",Pz(edge),InpReactAtr,InpReactWindow,Pz(inval));
+   if(p.state==ZS_TOUCHED || p.state==ZS_APPROACHING)
+      return StringFormat("confirmed: wait for a closed M5 trigger (break + engulf/pin) | invalid %s",Pz(inval));
+   return StringFormat("confirmed - watch the trigger | invalid %s",Pz(inval));
+}
 string PickTip(const SPick &p)
 {
-   return StringFormat("%s %s #%d | %s-%s | P %.0f | %s | tests %d react %d | dist %.1f ATR | twins %d",
+   double rn=0.0,ra=0.0; bool ok=false;
+   string pat=PickPattern(p,rn,ra,ok);
+   return StringFormat("%s %s #%d | %s-%s | P %.0f | %s | touches %d continuation %d | dist %.1f ATR | twins %d | pattern %s rej %.2f",
                        TfName(g_eng[p.eng].tf),(p.dir>0)?"DEMAND":"SUPPLY",p.rank,
                        Pz(p.bot),Pz(p.top),p.prob,StateShort(p.state),p.touches,p.reactions,
-                       p.distAtr,p.mergedCnt);
+                       p.distAtr,p.mergedCnt,(StringLen(pat)>0)?pat:"-",rn);
 }
 // Two picks that cover the same price from different timeframes are only
 // suppressed when they are the same size (a true duplicate). A small zone
@@ -4908,7 +5033,8 @@ void CpLabel(const int idx,const int x,const int y,const string text,const color
 // so neither can be drawn on top of the other at any chart width.
 int RailColWidth()
 {
-   return (g_railNeedPx>InpRailColW)?g_railNeedPx:InpRailColW;
+   int w=(g_railNeedPx>InpRailColW)?g_railNeedPx:InpRailColW;
+   return IMin(w,220);                     // a bad measurement can never eat the chart
 }
 int RailCols()
 {
@@ -5112,7 +5238,9 @@ void RenderCleanPanel()
    int avail=(W>0)?(RailLeftEdge()-InpCleanX-12-22):900;
    int capW=(W>0)?(int)((double)W*0.62):900;
    if(avail>capW) avail=capW;
-   if(avail<240) avail=240;
+   int floorPx=(W>0)?(int)((double)W*0.55):300;
+   if(floorPx>520) floorPx=520;
+   if(avail<floorPx) avail=floorPx;
    if(avail!=g_cpBudget)                       // chart resized: refit every row
    {
       g_cpBudget=avail;
@@ -5182,6 +5310,22 @@ void RenderCleanPanel()
       }
    }
    else CleanRow(ln,"PLAN stand aside - the focus timeframe has no qualified zone",CP_DIM);
+   // candle evidence for the plan's zone: pattern, close side, rejection quality
+   if(havePlan)
+   {
+      SPick pp=g_pick[g_focusEng*CP_SLOTS];
+      double rn=0.0,ra=0.0; bool sideOK=false;
+      string pat=PickPattern(pp,rn,ra,sideOK);
+      string sideTxt=(StringLen(pat)==0)?"zone not tested yet":(sideOK?"close on the right side":"close still inside the zone");
+      CleanRow(ln,StringFormat("CANDLE %s %s | %s | rej %.2f avg %.2f",
+               TfName(g_eng[g_focusEng].tf),(StringLen(pat)>0)?pat:"-",sideTxt,
+               rn,ra),sideOK?CP_TXT:CP_DIM);
+   }
+   if(havePlan)
+   {
+      string need=PickNeed(g_pick[g_focusEng*CP_SLOTS]);
+      if(StringLen(need)>0) CleanRow(ln,"WAIT "+need,CP_DIM);
+   }
    // a plan can disagree with the multi-timeframe bias: say it, never hide it
    if(havePlan && MathAbs(g_biasVal)>0.15 && ((g_biasVal>0.0)!=planLong))
       CleanRow(ln,StringFormat("CONFLICT plan is %s while the multi-timeframe bias is %+.2f - counter-trend, size down",
@@ -5197,7 +5341,10 @@ void RenderCleanPanel()
       int fe=g_focusEng;
       int tN=0,tOK=0;
       for(int b=0;b<10;b++) { tN+=g_eng[fe].stN[b]; tOK+=g_eng[fe].stOK[b]; }
-      CleanRow(ln,StringFormat("HIST %s zone touches n=%d reaction %.0f%% | blended %.0f%% into P | pick %.1f ms",
+      // "reaction" here means: price moved InpReactAtr x ATR beyond the far edge
+      // within InpReactWindow bars after a touch. That is a continuation rate,
+      // measured after the move, not a hit probability.
+      CleanRow(ln,StringFormat("HIST %s touches n=%d continuation %.0f%% | blended %.0f%% into P | pick %.1f ms",
                TfName(g_eng[fe].tf),tN,(tN>0)?100.0*tOK/tN:0.0,InpHistBlend*100.0,(double)g_usPick/1000.0),CP_DIM);
    }
    CleanRow(ln,"NOTE P ranks confluence; size the risk on the zone, never on P alone.",CP_DIM);
@@ -5399,6 +5546,7 @@ bool ValidInputs()
    if(InpMinDispAtr<0.0 || InpMinFvgAtr<0.0 || InpMinZoneAtr<0.0 || InpMaxZoneAtr<=InpMinZoneAtr) return false;
    if(InpZoneLifeDays<=0.0 || InpApproachAtr<0.0 || InpApproachBars<2) return false;
    if(InpReactAtr<=0.0 || InpReactWindow<1 || InpAbsorbBars<2) return false;
+   if(InpPatWeight<0.0 || InpPatWeight>2.0) return false;
    if(InpConfirmBars<1 || InpAcceptBars<1 || InpFlowDivBars<3 || InpFlowHistoryBars<0) return false;
    if(InpAsiaStart<0 || InpAsiaStart>23 || InpAsiaEnd<0 || InpAsiaEnd>24) return false;
    if(InpLondonStart<0 || InpLondonStart>23 || InpLondonEnd<0 || InpLondonEnd>24) return false;
