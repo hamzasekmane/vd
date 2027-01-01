@@ -53,7 +53,7 @@
 //|     IS/OOS stats, CSV logging, chart visuals, panel & alerts.    |
 //+------------------------------------------------------------------+
 #property copyright "GoldPOI v5"
-#property version   "6.02"
+#property version   "7.00"
 #property description "XAUUSD price-behavior engine + top-2 confluence-weighted zones per timeframe (analysis only)."
 #property indicator_chart_window
 #include <Canvas\Canvas.mqh>
@@ -1601,17 +1601,16 @@ public:
       if(q.structSweep) l+=0.10;
       if(q.faLink) l+=0.15;
       q.induce=false; q.inducePx=0.0;
+      // Exactly ONE liquidity bonus, as before: the original loop stopped at the
+      // first match with `break`. The scan now continues, but only to record
+      // WHICH kind of pool it is - the score contribution stays +0.15 once.
+      bool liqHit=false;
       for(int k=0;k<nlv;k++)
       {
          if(!lv[k].active || lv[k].state!=0 || lv[k].dir!=q.dir) continue;
-         if(lv[k].price>=q.bot-0.3*a && lv[k].price<=q.top+0.3*a)
-         {
-            l+=0.15;
-            // the same 0.3 ATR tolerance that already scored this pool now also
-            // records WHICH kind it is: an internal pool sitting on the zone is
-            // inducement - it is what pulls price in before the real move.
-            if(lv[k].scope==1 && !q.induce) { q.induce=true; q.inducePx=lv[k].price; }
-         }
+         if(lv[k].price<q.bot-0.3*a || lv[k].price>q.top+0.3*a) continue;
+         if(!liqHit) { l+=0.15; liqHit=true; }
+         if(lv[k].scope==1 && !q.induce) { q.induce=true; q.inducePx=lv[k].price; }
       }
       // a confirmed sweep of EXTERNAL liquidity that was then reclaimed is the
       // stop-run / liquidity-grab pattern; on an internal pool it is inducement.
@@ -5606,6 +5605,27 @@ void RenderPicks()
 //------------------------------------------------------------------+
 //| The panel: one block, max CP_ROWS lines, nothing overlaps.       |
 //------------------------------------------------------------------+
+// v7 phase 6: "latest structure event" was only in the CCanvas dashboard. The
+// clean panel now names it with its age so the reader can judge freshness.
+string LastStructureText()
+{
+   int n=g_eng[0].nev, i=g_eng[0].n-1;
+   if(n<=0 || i<0) return "";
+   int best=-1;
+   for(int k=0;k<n;k++)
+   {
+      if(g_eng[0].ev[k].bar>i || g_eng[0].ev[k].bar<0) continue;
+      if(best<0) { best=k; continue; }
+      if(g_eng[0].ev[k].bar>g_eng[0].ev[best].bar) best=k;
+      else if(g_eng[0].ev[k].bar==g_eng[0].ev[best].bar &&
+              g_eng[0].ev[k].major>g_eng[0].ev[best].major) best=k;
+   }
+   if(best<0) return "";
+   int age=i-g_eng[0].ev[best].bar;
+   return StringFormat("STRUCT %s %s | %d bars ago",
+                       EvtName(g_eng[0].ev[best]),
+                       (g_eng[0].ev[best].dir>0)?"UP":"DOWN",age);
+}
 color CF_DIMCLR()
 {
    if(g_confState==CF_CONFIRMED) return CP_GOLD;
@@ -5686,7 +5706,7 @@ void RenderCleanPanel()
    if(px<=0.0) px=g_eng[0].r[i].close;
    int sess=SessionId(TimeTradeServer());
    int ln=0;
-   CleanRow(ln,StringFormat("GOLD POI v6 | %s %s | %s | ATR %s | spread %d (%.2f)",
+   CleanRow(ln,StringFormat("GOLD POI v7 | %s %s | %s | ATR %s | spread %d (%.2f)",
             _Symbol,TfName(g_eng[0].tf),SessionName(sess),Pz(a),
             (int)SymbolInfoInteger(_Symbol,SYMBOL_SPREAD),SpreadPrice()),CP_TXT);
    CleanRow(ln,"TOP-2 PER TIMEFRAME  P = confluence weight 0-100 (heuristic, not a hit rate)  D=demand S=supply",CP_DIM);
@@ -5766,7 +5786,12 @@ void RenderCleanPanel()
       color sc=CF_DIMCLR();
       CleanRow(ln,StringFormat("STATE %-9s | EV %d+/%d- | %s",
                ConfName(g_confState),g_confPos,g_confNeg,g_confPosTxt),sc);
-      if(StringLen(g_confWhy)>0) CleanRow(ln,"REJECT "+g_confWhy,CP_GOLD);
+      if(StringLen(g_confWhy)>0)
+         CleanRow(ln,"REJECT "+g_confWhy,CP_GOLD);
+      else if(StringLen(g_confNegTxt)>0)
+         CleanRow(ln,"AGAINST "+g_confNegTxt,CP_GOLD);
+      string stTxt=LastStructureText();
+      if(StringLen(stTxt)>0) CleanRow(ln,stTxt,CP_DIM);
    }
    // a plan can disagree with the multi-timeframe bias: say it, never hide it
    if(havePlan && MathAbs(g_biasVal)>0.15 && ((g_biasVal>0.0)!=planLong))
