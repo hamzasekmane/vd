@@ -553,6 +553,8 @@ SScen    g_sc;
 SScen    g_scClosed;
 int      g_flowCls=DQ_E;
 string   g_mtfTxt="";
+int      g_regBits=0;          // v7 phase 3: derived regime detail (bits)
+string   g_regDetail="";       // short token for the panel
 double   g_lastBid=0.0;
 string   g_alertKeys[];
 int      g_alertHead=0;
@@ -3219,6 +3221,59 @@ CTrendEntry g_tr;
 //+------------------------------------------------------------------+
 //| Zone map: merge zones of ALL timeframes, keep the strongest       |
 //+------------------------------------------------------------------+
+// v7 phase 3: the existing RG_* classification stays the primary one (it feeds
+// the buffer and the stats buckets). This is a derived, display-only detail on
+// top of it, built from values that already exist: trend vs major trend for
+// strong/weak, the position inside the measured range for accumulation vs
+// distribution, the profile POC as a fallback. No new threshold: the only split
+// introduced is "thirds of the range", which is a definition, not a tuning knob.
+#define RG_D_STRONG   1
+#define RG_D_WEAK     2
+#define RG_D_ACCUM    3
+#define RG_D_DISTRIB  4
+#define RG_D_RANGE    5
+#define RG_D_COMPRESS 6
+#define RG_D_EXPAND   7
+#define RG_D_NEWS     8
+#define RG_D_TRANS    9
+string RegimeDetailToken(const int bits)
+{
+   if(bits==RG_D_STRONG)   return "STRONG";
+   if(bits==RG_D_WEAK)     return "WEAK";
+   if(bits==RG_D_ACCUM)    return "ACCUM";
+   if(bits==RG_D_DISTRIB)  return "DISTRIB";
+   if(bits==RG_D_RANGE)    return "RANGE";
+   if(bits==RG_D_COMPRESS) return "COMPRESS";
+   if(bits==RG_D_EXPAND)   return "EXPAND";
+   if(bits==RG_D_NEWS)     return "NEWS";
+   return "TRANS";
+}
+void UpdateRegimeDetail()
+{
+   g_regBits=0; g_regDetail="";
+   if(!g_eng[0].on || g_eng[0].n<50) return;
+   int rg=g_eng[0].regime;
+   int tr=g_eng[0].trend, mj=g_eng[0].mjTrend;
+   double px=g_eng[0].r[g_eng[0].n-1].close;
+   if(rg==RG_NEWS) { g_regBits=RG_D_NEWS; }
+   else if(rg==RG_TRENDING)
+      g_regBits=((tr!=0 && mj==tr) ? RG_D_STRONG : RG_D_WEAK);
+   else if(rg==RG_EXPANSION || rg==RG_HIGHVOL) { g_regBits=RG_D_EXPAND; }
+   else if(rg==RG_RANGING || rg==RG_COMPRESSION || rg==RG_LOWVOL)
+   {
+      if(g_eng[0].rangeOK && g_eng[0].rangeHi>g_eng[0].rangeLo)
+      {
+         double pos=(px-g_eng[0].rangeLo)/(g_eng[0].rangeHi-g_eng[0].rangeLo);
+         if(pos<=1.0/3.0)      g_regBits=RG_D_ACCUM;
+         else if(pos>=2.0/3.0) g_regBits=RG_D_DISTRIB;
+         else                  g_regBits=RG_D_RANGE;
+      }
+      else if(g_eng[0].hasProf) g_regBits=(px<g_eng[0].poc)?RG_D_ACCUM:RG_D_DISTRIB;
+      else g_regBits=(rg==RG_COMPRESSION)?RG_D_COMPRESS:RG_D_RANGE;
+   }
+   else { g_regBits=RG_D_TRANS; }
+   g_regDetail=RegimeDetailToken(g_regBits);
+}
 void BuildMap()
 {
    ArrayResize(g_map,0);
@@ -3337,6 +3392,7 @@ void RankAll()
          g_eng[e2].trend!=g_eng[0].trend) conflict=true;
    }
    g_mtfTxt=t+(conflict?"  [TF CONFLICT]":"");
+   UpdateRegimeDetail();
    BuildMap();
    g_usRank=GetMicrosecondCount()-t0;
 }
@@ -5519,8 +5575,9 @@ void RenderCleanPanel()
    string bias="NEUTRAL";
    if(g_biasVal>0.15) bias="LONG";
    if(g_biasVal<-0.15) bias="SHORT";
-   CleanRow(ln,StringFormat("BIAS %s %+.2f | regime %s | flow %s | macro %s | news %s",
-            PadR(bias,7),g_biasVal,RegimeName(g_eng[0].regime),DqName(g_eng[0].flowClassNow),
+   CleanRow(ln,StringFormat("BIAS %s %+.2f | regime %s(%s) | flow %s | macro %s | news %s",
+            PadR(bias,7),g_biasVal,RegimeName(g_eng[0].regime),
+            (StringLen(g_regDetail)>0)?g_regDetail:"-",DqName(g_eng[0].flowClassNow),
             g_fundAvail?"B":"-",g_newsWindow?"BLOCK":"clear"),CP_TXT);
    string liqTxt=LiquidityLine();
    if(StringLen(liqTxt)>0) CleanRow(ln,liqTxt,CP_DIM);
