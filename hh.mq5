@@ -212,6 +212,8 @@ input double InpMaxDistAtr    = 1.0;
 input double InpMinRR         = 1.5;
 input int    InpConfirmFresh  = 8;
 input bool   InpBlockNews     = true;
+input bool   InpConfEngine    = false;  // v7: evidence-based WATCH/SETUP/CONFIRMED explanation layer
+                                        // (analysis only: it labels and explains, it never adds a signal)
 input group "=== Fundamental context ==="
 input bool   InpUsdMacro      = true;
 input int    InpNewsLeadMin   = 20;
@@ -553,6 +555,9 @@ SScen    g_sc;
 SScen    g_scClosed;
 int      g_flowCls=DQ_E;
 string   g_mtfTxt="";
+int      g_confState=0;        // v7 phase 4: CF_NONE / CF_WATCH / CF_SETUP / CF_CONFIRMED
+int      g_confPos=0, g_confNeg=0;
+string   g_confWhy="", g_confPosTxt="", g_confNegTxt="";
 int      g_regBits=0;          // v7 phase 3: derived regime detail (bits)
 string   g_regDetail="";       // short token for the panel
 double   g_lastBid=0.0;
@@ -3435,9 +3440,100 @@ bool IsConfirmed(const SZone &q,const int i)
    if(q.sweepLink==2 && q.linkBar>=0 && i-q.linkBar<=InpSweepRecency) return true;
    return false;
 }
+//+------------------------------------------------------------------+
+//| v7 phase 4: central evidence-based confirmation                  |
+//| Consumes what the engines already computed - it never re-scores  |
+//| anything and never creates a signal. Gates use existing inputs.  |
+//+------------------------------------------------------------------+
+#define CF_NONE      0
+#define CF_WATCH     1
+#define CF_SETUP     2
+#define CF_CONFIRMED 3
+struct SEvidence
+{
+   int    pos;          // supportive items
+   int    neg;          // opposing items
+   int    failAt;       // index of the first failing gate, -1 = none
+   string why;          // the reason of that gate
+   string posTxt;       // which items are supportive
+   string negTxt;       // which items oppose
+};
+string ConfName(const int st)
+{
+   if(st==CF_CONFIRMED) return "CONFIRMED";
+   if(st==CF_SETUP)     return "SETUP";
+   if(st==CF_WATCH)     return "WATCH";
+   return "NONE";
+}
+// ten independent pieces of evidence, every one of them already measured
+void ConfBuild(SEvidence &ev,const SZone &q,const int i,const double bid)
+{
+   ev.pos=0; ev.neg=0; ev.failAt=-1; ev.why=""; ev.posTxt=""; ev.negTxt="";
+   double a=g_eng[0].atr[i];
+   if(a<=0.0) a=_Point;
+   // 1 structure
+   if(q.choch || q.structSweep) { ev.pos++; ev.posTxt+="struct "; } else ev.negTxt+="noStruct ";
+   // 2 liquidity
+   if(q.sweepLink>=1 || q.faLink || q.stopRun) { ev.pos++; ev.posTxt+="liq "; }
+   else if(q.induce) { ev.neg++; ev.negTxt+="induceOnly "; }
+   else ev.negTxt+="noLiq ";
+   // 3 price action at the zone
+   if(q.lastRej>=0.55) { ev.pos++; ev.posTxt+="pa "; } else ev.negTxt+="noPA ";
+   // 4 momentum / failed continuation
+   if(q.failCont || q.apprExh || q.momD>0.0) { ev.pos++; ev.posTxt+="mom "; } else ev.negTxt+="noMom ";
+   // 5 zone strength
+   if(q.tech>=InpMinTechScore) { ev.pos++; ev.posTxt+="tech "; } else { ev.neg++; ev.negTxt+="weakTech "; }
+   // 6 multi-timeframe
+   if(q.g[GP_G_MTF]>=0.62) { ev.pos++; ev.posTxt+="mtf "; }
+   else if(q.g[GP_G_MTF]>=0.0 && q.g[GP_G_MTF]<=0.38) { ev.neg++; ev.negTxt+="mtfAgainst "; }
+   else ev.negTxt+="mtfNA ";
+   // 7 regime agreement (uses the phase-3 detail, no new threshold)
+   bool regOK=(g_regBits==RG_D_STRONG && g_eng[0].trend==q.dir) ||
+              (g_regBits==RG_D_ACCUM   && q.dir>0) ||
+              (g_regBits==RG_D_DISTRIB && q.dir<0) ||
+              (g_regBits==RG_D_RANGE);
+   bool regBad=(g_regBits==RG_D_STRONG && g_eng[0].trend!=q.dir && g_eng[0].trend!=0) ||
+               (g_regBits==RG_D_ACCUM   && q.dir<0) ||
+               (g_regBits==RG_D_DISTRIB && q.dir>0);
+   if(regOK) { ev.pos++; ev.posTxt+="regime "; }
+   else if(regBad) { ev.neg++; ev.negTxt+="regimeAgainst "; }
+   // 8 volatility
+   if(g_eng[0].regime!=RG_HIGHVOL) { ev.pos++; ev.posTxt+="vol "; } else { ev.neg++; ev.negTxt+="hiVol "; }
+   // 9 data quality
+   if(q.dq<=DQ_C) { ev.pos++; ev.posTxt+="dq "; } else { ev.neg++; ev.negTxt+="lowDQ "; }
+   // 10 opposing context (news + missing groups)
+   if((InpBlockNews && g_newsWindow) || (q.missing&(1<<GP_G_FLOW))!=0) { ev.neg++; ev.negTxt+="context "; }
+   else { ev.pos++; ev.posTxt+="contextOK "; }
+   //--- gates, in the order a trader would check them --------------------
+   if(InpBlockNews && g_newsWindow)                                  { ev.failAt=0; ev.why="USD news window"; return; }
+   if(q.state==ZS_MITIGATED || q.state==ZS_INVALIDATED || q.state==ZS_EXPIRED || q.dead)
+                                                                     { ev.failAt=1; ev.why="zone mitigated/dead"; return; }
+   if(q.tech<InpMinTechScore)                                        { ev.failAt=2; ev.why=StringFormat("zone tech %.0f < %.0f",q.tech,InpMinTechScore); return; }
+   if(q.overall<InpScenMinScore)                                     { ev.failAt=3; ev.why=StringFormat("score %.0f < %.0f",q.overall,InpScenMinScore); return; }
+   if(q.conf<1)                                                      { ev.failAt=4; ev.why="confidence LOW (evidence spread)"; return; }
+   if(!IsConfirmed(q,i))                                             { ev.failAt=5; ev.why="waiting for the confirmation leg"; return; }
+   double dz=(q.dir>0)?(bid-q.top):(q.bot-bid);
+   if(MathAbs(dz)>InpScenMaxDistAtr*a)                               { ev.failAt=6; ev.why=StringFormat("price %.1f ATR away",MathAbs(dz)/a); return; }
+   double opp=0.0;
+   if(OpposingEdge(q,opp))
+   {
+      double room=(q.dir>0)?(opp-q.top):(q.bot-opp);
+      double risk=(q.top-q.bot)+0.2*a;
+      if(risk>0.0 && room/risk<InpMinRR)                             { ev.failAt=7; ev.why=StringFormat("room %.1fR < %.1fR",room/risk,InpMinRR); return; }
+   }
+}
+int ConfStateOf(const int scnState,const SEvidence &ev)
+{
+   if(scnState==SCN_BUY || scnState==SCN_SELL) return CF_CONFIRMED;
+   if(ev.failAt<0 || ev.failAt>=5) return CF_SETUP;   // only the trigger/price/room is missing
+   if(ev.failAt>=2)                return CF_WATCH;   // strength/score still missing
+   return CF_NONE;                                    // blocked by context or a dead zone
+}
 void ComputeScenario(const double bid)
 {
    ScenInit(g_sc);
+   g_confState=0; g_confPos=0; g_confNeg=0;
+   g_confWhy=""; g_confPosTxt=""; g_confNegTxt="";
    int i=g_eng[0].n-1;
    if(i<10 || g_nRank==0) return;
    double a=g_eng[0].atr[i];
@@ -3520,6 +3616,14 @@ void ComputeScenario(const double bid)
    g_sc.distAtr=dist/a;
    BuildEvidence(g_eng[0].z[pick],g_sc.pros,g_sc.cons);
    g_sc.note=note;
+   // v7 phase 4: the same zone, judged once more by the central evidence layer.
+   // Off by default; it labels the state and names the missing gate, it never
+   // turns a WATCH into a signal and never suppresses an existing one.
+   SEvidence ev;
+   ConfBuild(ev,g_eng[0].z[pick],i,bid);
+   g_confPos=ev.pos; g_confNeg=ev.neg;
+   g_confWhy=ev.why; g_confPosTxt=ev.posTxt; g_confNegTxt=ev.negTxt;
+   g_confState=InpConfEngine?ConfStateOf(state,ev):0;
    if(state==SCN_WATCH)
    {
       string need="";
@@ -5419,6 +5523,12 @@ void RenderPicks()
 //------------------------------------------------------------------+
 //| The panel: one block, max CP_ROWS lines, nothing overlaps.       |
 //------------------------------------------------------------------+
+color CF_DIMCLR()
+{
+   if(g_confState==CF_CONFIRMED) return CP_GOLD;
+   if(g_confState==CF_SETUP)     return CP_TXT;
+   return CP_DIM;
+}
 void CleanRow(int &ln,const string s,const color c)
 {
    if(ln<0 || ln>=CP_ROWS) return;
@@ -5567,6 +5677,13 @@ void RenderCleanPanel()
    {
       string need=PickNeed(g_pick[g_focusEng*CP_SLOTS]);
       if(StringLen(need)>0) CleanRow(ln,"WAIT "+need,CP_DIM);
+   }
+   if(InpConfEngine && g_confState>0)
+   {
+      color sc=CF_DIMCLR();
+      CleanRow(ln,StringFormat("STATE %-9s | EV %d+/%d- | %s",
+               ConfName(g_confState),g_confPos,g_confNeg,g_confPosTxt),sc);
+      if(StringLen(g_confWhy)>0) CleanRow(ln,"REJECT "+g_confWhy,CP_GOLD);
    }
    // a plan can disagree with the multi-timeframe bias: say it, never hide it
    if(havePlan && MathAbs(g_biasVal)>0.15 && ((g_biasVal>0.0)!=planLong))
