@@ -1,5 +1,50 @@
 # Changelog — Gold POI
 
+## 7.00 — six intelligence layers (price action, liquidity, regime, confirmation, learning, dashboard)
+
+Full Arabic write-up: `docs/V7_AR.md`. Plan it implements: `docs/PLAN_v7_AR.md`.
+
+Every phase ships behind no new threshold: one new input in total (`InpConfEngine`,
+off by default). No weight, gate, buffer, ENUM_GP_REGIME or `IsConfirmed` was changed.
+
+- **Phase 1 — price action.** `CEngine::UpdateMomentum()`: the delta of the newest
+  bar against the mean of the last `InpFlowDivBars` bars, normalised by the larger
+  of the two, so acceleration is measured without a threshold. `SZone.momD`
+  (signed for the zone) and `SZone.failCont` (the leg into the zone lost
+  momentum). `Exhaust()` is now evaluated once per bar instead of per zone.
+- **Phase 2 — liquidity map.** `LevelExternal()` splits the ten pool codes into
+  external (BSL/SSL/PDH/PDL/PWH/PWL/ASH/ASL) and internal (EQH/EQL);
+  `SZone.sweepLvCode` records which pool a confirmed sweep liquidated;
+  `induce` marks an internal pool inside the zone (same 0.3 ATR tolerance that
+  already scored liquidity); `stopRun` marks a confirmed external sweep that was
+  reclaimed. New `LIQ` panel row with pool counts and the next target each way.
+- **Phase 3 — regime detail.** `UpdateRegimeDetail()` derives STRONG/WEAK,
+  ACCUM/DISTRIB (thirds of the measured range, POC as fallback), EXPAND,
+  COMPRESS, NEWS, TRANS on top of the untouched `RG_*` primary classification.
+- **Phase 4 — central confirmation.** `SEvidence` + `ConfBuild()` /
+  `ConfStateOf()`: ten evidence items and eight gates, all reusing existing
+  inputs, producing NONE / WATCH / SETUP / CONFIRMED plus the reason of the first
+  failing gate. CONFIRMED is still produced only by `ComputeScenario`, so the
+  layer explains and cannot create or suppress a signal.
+- **Phase 5 — learning.** `SetupType()` labels every zone exclusively; new
+  `stTyN/stTyOK` (by type) and `stOiN/stOiOK` (out-of-sample subset) buckets; the
+  OOS cutoff is a birth-time split fixed once per session and carried through the
+  periodic rebuild. `PrintStats` gained the type / timeframe / IS-vs-OOS tables
+  and the panel `HIST` row now shows IS and OOS continuation.
+- **Phase 6 — dashboard.** `LastStructureText()` (latest structure event with its
+  age), `STATE` row with the evidence lists, `REJECT`/`AGAINST` rows. Panel
+  maximum is 20 rows of `CP_ROWS=24`.
+- `#property version` 7.00, panel header GOLD POI v7.
+
+Verification: balance 788/788 · 4022/4022 · 1929/1929 (6228 lines); seven g++
+harnesses on the extracted functions (phase 1 momentum, phase 2 pool
+classification, phase 3 regime detail 14 branches, phase 4 13 gate scenarios,
+phase 5 32 flag combinations, phase 6 event selection, plus a 300,000-case
+regression proving the rewritten liquidity loop still contributes exactly one
++0.15 bonus, as the pre-v7 `break` did) — all passed;
+`tools/top2_sim.py` clean; still zero trading functions; **MetaEditor not run
+here**.
+
 ## 6.02 — deep audit: silent series hole, statistics reset, Asia fill-bar look-ahead
 
 Full report: `docs/AUDIT_v601_DEEP.md`.

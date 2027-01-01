@@ -53,7 +53,7 @@
 //|     IS/OOS stats, CSV logging, chart visuals, panel & alerts.    |
 //+------------------------------------------------------------------+
 #property copyright "GoldPOI v5"
-#property version   "6.02"
+#property version   "7.00"
 #property description "XAUUSD price-behavior engine + top-2 confluence-weighted zones per timeframe (analysis only)."
 #property indicator_chart_window
 #include <Canvas\Canvas.mqh>
@@ -212,6 +212,8 @@ input double InpMaxDistAtr    = 1.0;
 input double InpMinRR         = 1.5;
 input int    InpConfirmFresh  = 8;
 input bool   InpBlockNews     = true;
+input bool   InpConfEngine    = false;  // v7: evidence-based WATCH/SETUP/CONFIRMED explanation layer
+                                        // (analysis only: it labels and explains, it never adds a signal)
 input group "=== Fundamental context ==="
 input bool   InpUsdMacro      = true;
 input int    InpNewsLeadMin   = 20;
@@ -380,6 +382,13 @@ struct SZone
    double   snapTech;
    int      snapRegime;
    int      snapSess;
+   int      sweepLvCode;   // which pool the confirmed sweep liquidated
+   bool     induce;        // an internal pool sits inside the zone: price is drawn here first
+   double   inducePx;
+   bool     stopRun;       // external liquidity swept and reclaimed
+   double   momD;          // momentum change of the touch bar vs the recent mean, signed for this zone
+   int      momCls;        // data class of the momentum source (DQ_*)
+   bool     failCont;      // the leg INTO this zone lost momentum after touching it
    double   g[GP_NG];
    double   overall;
    double   tech;
@@ -399,6 +408,7 @@ struct SLevel
    int    firstBeyond;
    int    lastEvent;
    bool   active;
+   int    scope;        // 0 = external pool, 1 = internal pool
 };
 struct SSweep
 {
@@ -545,6 +555,11 @@ SScen    g_sc;
 SScen    g_scClosed;
 int      g_flowCls=DQ_E;
 string   g_mtfTxt="";
+int      g_confState=0;        // v7 phase 4: CF_NONE / CF_WATCH / CF_SETUP / CF_CONFIRMED
+int      g_confPos=0, g_confNeg=0;
+string   g_confWhy="", g_confPosTxt="", g_confNegTxt="";
+int      g_regBits=0;          // v7 phase 3: derived regime detail (bits)
+string   g_regDetail="";       // short token for the panel
 double   g_lastBid=0.0;
 string   g_alertKeys[];
 int      g_alertHead=0;
@@ -636,6 +651,17 @@ bool IsKill(const datetime t)
 // contiguous prefix is appended instead and the remainder is retried on the
 // next tick. A weekend/session gap can only ever sit at the chunk boundary,
 // so a normal Monday morning is never rejected.
+// v7 phase 2: every pool the engine already tracks is either EXTERNAL (the
+// swings/states that define the dealing range and time extremes: BSL, SSL,
+// PDH/PDL, PWH/PWL, ASH/ASL) or INTERNAL (equal highs/lows resting between
+// them). No new computation - the tag follows the level code that SetLevel()
+// already stores.
+bool LevelExternal(const int code)
+{
+   return (code==LV_BSL || code==LV_SSL || code==LV_PDH || code==LV_PDL ||
+           code==LV_PWH || code==LV_PWL || code==LV_ASH || code==LV_ASL);
+}
+string LevelScopeName(const int scope) { return (scope==1)?"internal":"external"; }
 int ContiguousCount(const MqlRates &a[],const int n,const int ps)
 {
    if(n<=0) return 0;
@@ -764,8 +790,35 @@ void ZoneInit(SZone &q)
    q.apprKnown=false; q.apprImp=false; q.apprExh=false; q.apprVel=0.0; q.apprEff=0.0;
    q.sweepLink=0; q.linkBar=-1; q.faLink=false; q.cProf=false;
    q.snapTech=0.0; q.snapRegime=0; q.snapSess=0;
+   q.sweepLvCode=0; q.induce=false; q.inducePx=0.0; q.stopRun=false;
+   q.momD=-9.0; q.momCls=DQ_E; q.failCont=false;
    for(int k=0;k<GP_NG;k++) q.g[k]=-1.0;
    q.overall=0.0; q.tech=0.0; q.conf=0; q.dq=DQ_A; q.missing=0; q.flowClass=DQ_E;
+}
+// v7 phase 5: one mutually-exclusive label per zone, in the order a trader
+// would read it. It only describes what the zone already is - nothing is
+// recomputed and no threshold is involved.
+int SetupType(const SZone &q)
+{
+   if(q.sweepLink==2 && q.choch) return 0;
+   if(q.sweepLink==2)            return 1;
+   if(q.choch)                   return 2;
+   if(q.faLink)                  return 3;
+   if(q.overlap)                 return 4;
+   if((q.type&GP_TYPE_OB)!=0)    return 5;
+   if((q.type&GP_TYPE_FVG)!=0)   return 6;
+   return 7;
+}
+string SetupTypeName(const int t)
+{
+   if(t==0) return "sweep+choch";
+   if(t==1) return "sweep";
+   if(t==2) return "choch";
+   if(t==3) return "failed-auction";
+   if(t==4) return "OB+FVG";
+   if(t==5) return "OB";
+   if(t==6) return "FVG";
+   return "other";
 }
 void ScenInit(SScen &s)
 {
@@ -845,6 +898,10 @@ public:
    double    cvd[];
    int       flowFrom;
    int       flowClassNow;
+   double    momRaw;          // -9 = unknown; else flow acceleration of the last bar vs its window
+   int       momCls;
+   bool      exhBuy;          // the sell-off into a demand zone lost momentum
+   bool      exhSell;         // the rally into a supply zone lost momentum
    bool      hasProf;
    double    poc;
    double    vah;
@@ -854,6 +911,11 @@ public:
    double    er30;
    int       stN[10];
    int       stOK[10];
+   int       stTyN[8];        // v7 phase 5: setups by type
+   int       stTyOK[8];
+   int       stOiN[10];       // out-of-sample subset of stN/stOK
+   int       stOiOK[10];
+   datetime  oosT;            // OOS cutoff; set once per session, never moves
    double    stMFE[10];
    double    stMAE[10];
    double    stTTR[10];
@@ -875,10 +937,13 @@ public:
       curDayKey=-1; dayHi=0.0; dayLo=0.0; lastDow=-1; weekHi=0.0; weekLo=0.0;
       asiaAct=false; asiaHi=0.0; asiaLo=0.0;
       flowFrom=2000000000; flowClassNow=DQ_E;
+      momRaw=-9.0; momCls=DQ_E; exhBuy=false; exhSell=false;
       hasProf=false; poc=0.0; vah=0.0; val=0.0;
       regime=RG_UNKNOWN; atrRatio=1.0; er30=0.0;
       initTotal=0; usBar=0;
       ArrayInitialize(stN,0);   ArrayInitialize(stOK,0);
+      ArrayInitialize(stTyN,0); ArrayInitialize(stTyOK,0);
+      ArrayInitialize(stOiN,0); ArrayInitialize(stOiOK,0);
       ArrayInitialize(stMFE,0.0); ArrayInitialize(stMAE,0.0); ArrayInitialize(stTTR,0.0);
       ArrayInitialize(rgN,0);   ArrayInitialize(rgOK,0);
       ArrayInitialize(ssN,0);   ArrayInitialize(ssOK,0);
@@ -973,6 +1038,7 @@ public:
          if(lv[k].code!=code) continue;
          if(MathAbs(lv[k].price-price)<_Point*0.5) { lv[k].active=true; return; }
          lv[k].price=price; lv[k].dir=dir; lv[k].fromBar=fromBar;
+         lv[k].scope=LevelExternal(code)?0:1;
          lv[k].state=0; lv[k].beyond=0; lv[k].firstBeyond=-1; lv[k].lastEvent=-1;
          lv[k].active=true;
          return;
@@ -980,6 +1046,7 @@ public:
       if(nlv>=GP_MAX_LEVELS) return;
       ArrayResize(lv,nlv+1,16);
       lv[nlv].code=code; lv[nlv].price=price; lv[nlv].dir=dir; lv[nlv].fromBar=fromBar;
+      lv[nlv].scope=LevelExternal(code)?0:1;
       lv[nlv].state=0; lv[nlv].beyond=0; lv[nlv].firstBeyond=-1; lv[nlv].lastEvent=-1;
       lv[nlv].active=true;
       nlv++;
@@ -1016,7 +1083,7 @@ public:
       {
          if(z[k].dead || z[k].dir!=s.dir || z[k].bornBar>ref) continue;
          if(!NearSweep(z[k],s,tol)) continue;
-         if(level>z[k].sweepLink) { z[k].sweepLink=level; z[k].linkBar=ref; }
+         if(level>z[k].sweepLink) { z[k].sweepLink=level; z[k].linkBar=ref; z[k].sweepLvCode=s.lvCode; }
       }
    }
    void LinkNewZone(SZone &q)
@@ -1028,7 +1095,7 @@ public:
          if(q.bornBar>ref || ref-q.bornBar>InpSweepRecency) continue;
          if(!NearSweep(q,sw[k],0.3*sw[k].atrAt)) continue;
          int lvl=(sw[k].state==1)?2:1;
-         if(lvl>q.sweepLink) { q.sweepLink=lvl; q.linkBar=ref; }
+         if(lvl>q.sweepLink) { q.sweepLink=lvl; q.linkBar=ref; q.sweepLvCode=sw[k].lvCode; }
       }
    }
    void Kill(SZone &q,const int st,const int i) { q.state=st; q.dead=true; q.deadBar=i; }
@@ -1533,11 +1600,21 @@ public:
       if(q.sweepLink==2) l+=0.45; else if(q.sweepLink==1) l+=0.20;
       if(q.structSweep) l+=0.10;
       if(q.faLink) l+=0.15;
+      q.induce=false; q.inducePx=0.0;
+      // Exactly ONE liquidity bonus, as before: the original loop stopped at the
+      // first match with `break`. The scan now continues, but only to record
+      // WHICH kind of pool it is - the score contribution stays +0.15 once.
+      bool liqHit=false;
       for(int k=0;k<nlv;k++)
       {
          if(!lv[k].active || lv[k].state!=0 || lv[k].dir!=q.dir) continue;
-         if(lv[k].price>=q.bot-0.3*a && lv[k].price<=q.top+0.3*a) { l+=0.15; break; }
+         if(lv[k].price<q.bot-0.3*a || lv[k].price>q.top+0.3*a) continue;
+         if(!liqHit) { l+=0.15; liqHit=true; }
+         if(lv[k].scope==1 && !q.induce) { q.induce=true; q.inducePx=lv[k].price; }
       }
+      // a confirmed sweep of EXTERNAL liquidity that was then reclaimed is the
+      // stop-run / liquidity-grab pattern; on an internal pool it is inducement.
+      q.stopRun=(q.sweepLink==2 && q.sweepLvCode>0 && LevelExternal(q.sweepLvCode));
       q.cProf=false;
       if(useProfile && hasProf)
       {
@@ -1549,6 +1626,17 @@ public:
          }
       }
       q.g[GP_G_LIQ]=Bound(l,0.0,1.0);
+      // --- v7 phase 1: momentum change and failed continuation -------------
+      // Flow is measured on the chart timeframe only (role 0); on every other
+      // engine the value stays "unknown" instead of being filled with a guess.
+      if(role==0 && momRaw>-1.0)
+      {
+         q.momD=(q.dir>0)?momRaw:-momRaw;         // positive = flow accelerating the zone's way
+         q.momCls=momCls;
+      }
+      else { q.momD=-9.0; q.momCls=DQ_E; }
+      bool ex=(q.dir>0)?exhBuy:exhSell;           // the leg INTO the zone lost momentum
+      q.failCont=(ex && q.touches>0);
    }
    double IntrinsicTech(const SZone &q)
    {
@@ -1572,6 +1660,17 @@ public:
       int ss=IMin(3,IMax(0,q.snapSess));
       ssN[ss]++;
       if(q.touchOK) ssOK[ss]++;
+      // v7 phase 5: the same outcome, split by setup type and by sample.
+      // The split is by TIME of birth, never by the order of the loaded bars,
+      // so a reload cannot move a setup from one sample to the other.
+      int ty=SetupType(q);
+      stTyN[ty]++;
+      if(q.touchOK) stTyOK[ty]++;
+      if(oosT>0 && q.originTime>=oosT)
+      {
+         stOiN[b]++;
+         if(q.touchOK) stOiOK[b]++;
+      }
    }
    void FinishEval(SZone &q)
    {
@@ -1695,6 +1794,33 @@ public:
       for(int m=i;m>=lim;m--) if(dcl[m]>worst && dcl[m]<DQ_E) worst=dcl[m];
       flowClassNow=worst;
    }
+   // Momentum CHANGE, not momentum level: the signed delta of the newest bar
+   // against the mean delta of the last InpFlowDivBars bars, normalised by the
+   // larger of the two so it lands in [-1,+1] with no new threshold. On top of
+   // it the existing Exhaust() is evaluated once per bar for both directions so
+   // no zone has to recompute it.
+   void UpdateMomentum(const int i)
+   {
+      exhBuy=false; exhSell=false;
+      if(i>=13) { exhBuy=Exhaust(i,+1); exhSell=Exhaust(i,-1); }
+      momRaw=-9.0; momCls=DQ_E;
+      int W=InpFlowDivBars;
+      if(W<2 || i<W+1) return;
+      if(dcl[i]>=DQ_E) return;
+      double acc=0.0;
+      int ok=0;
+      for(int k=i-W;k<=i-1;k++)
+      {
+         if(dcl[k]>=DQ_E) continue;
+         acc+=dlt[k]; ok++;
+      }
+      if(ok<3) return;
+      double base=acc/(double)ok;
+      double now=dlt[i];
+      double scale=MathMax(MathMax(MathAbs(base),MathAbs(now)),1e-10);
+      momRaw=Bound((now-base)/scale,-1.0,1.0);
+      momCls=dcl[i];
+   }
    void UpdateRegime(const int i)
    {
       atrRatio=(sTR>0.0)?fTR/sTR:1.0;
@@ -1720,6 +1846,7 @@ public:
          for(int k=0;k<nlv;k++) StepLevel(k,i);
          StepSweeps(i);
          if(role==0) ComputeFlow(i);
+         if(role==0) UpdateMomentum(i);
          UpdateRegime(i);
          for(int k2=0;k2<nz;k2++) UpdateZone(z[k2],i);
       }
@@ -1781,6 +1908,7 @@ public:
       initTotal=got;
       if(role==0 && InpFlowMode==FLOW_AUTO) flowFrom=IMax(0,got-InpFlowHistoryBars);
       for(int k=0;k<got;k++) OnBar(tmp[k]);
+      if(oosT<=0 && got>=100) oosT=r[(int)(got*0.70)].time;   // fixed for the session
       BuildProfile();
       loaded=true;
       return true;
@@ -1807,16 +1935,23 @@ public:
          // of ZoneProb drop to "no sample" mid-session and the ranking jumps
          // for no market reason.
          int    kN[10],kOK[10],krN[9],krOK[9],ksN[4],ksOK[4];
+         int    ktyN[8],ktyOK[8],koiN[10],koiOK[10];
+         datetime kOos=oosT;
          double kMFE[10],kMAE[10],kTTR[10];
          ArrayCopy(kN,stN);     ArrayCopy(kOK,stOK);
          ArrayCopy(kMFE,stMFE); ArrayCopy(kMAE,stMAE); ArrayCopy(kTTR,stTTR);
          ArrayCopy(krN,rgN);    ArrayCopy(krOK,rgOK);
          ArrayCopy(ksN,ssN);    ArrayCopy(ksOK,ssOK);
+         ArrayCopy(ktyN,stTyN); ArrayCopy(ktyOK,stTyOK);
+         ArrayCopy(koiN,stOiN); ArrayCopy(koiOK,stOiOK);
          LoadInitial(InpHistoryBars);
          ArrayCopy(stN,kN);     ArrayCopy(stOK,kOK);
          ArrayCopy(stMFE,kMFE); ArrayCopy(stMAE,kMAE); ArrayCopy(stTTR,kTTR);
          ArrayCopy(rgN,krN);    ArrayCopy(rgOK,krOK);
          ArrayCopy(ssN,ksN);    ArrayCopy(ssOK,ksOK);
+         ArrayCopy(stTyN,ktyN); ArrayCopy(stTyOK,ktyOK);
+         ArrayCopy(stOiN,koiN); ArrayCopy(stOiOK,koiOK);
+         oosT=kOos;                                // the split never moves
       }
       BuildProfile();
       return got;
@@ -3141,6 +3276,59 @@ CTrendEntry g_tr;
 //+------------------------------------------------------------------+
 //| Zone map: merge zones of ALL timeframes, keep the strongest       |
 //+------------------------------------------------------------------+
+// v7 phase 3: the existing RG_* classification stays the primary one (it feeds
+// the buffer and the stats buckets). This is a derived, display-only detail on
+// top of it, built from values that already exist: trend vs major trend for
+// strong/weak, the position inside the measured range for accumulation vs
+// distribution, the profile POC as a fallback. No new threshold: the only split
+// introduced is "thirds of the range", which is a definition, not a tuning knob.
+#define RG_D_STRONG   1
+#define RG_D_WEAK     2
+#define RG_D_ACCUM    3
+#define RG_D_DISTRIB  4
+#define RG_D_RANGE    5
+#define RG_D_COMPRESS 6
+#define RG_D_EXPAND   7
+#define RG_D_NEWS     8
+#define RG_D_TRANS    9
+string RegimeDetailToken(const int bits)
+{
+   if(bits==RG_D_STRONG)   return "STRONG";
+   if(bits==RG_D_WEAK)     return "WEAK";
+   if(bits==RG_D_ACCUM)    return "ACCUM";
+   if(bits==RG_D_DISTRIB)  return "DISTRIB";
+   if(bits==RG_D_RANGE)    return "RANGE";
+   if(bits==RG_D_COMPRESS) return "COMPRESS";
+   if(bits==RG_D_EXPAND)   return "EXPAND";
+   if(bits==RG_D_NEWS)     return "NEWS";
+   return "TRANS";
+}
+void UpdateRegimeDetail()
+{
+   g_regBits=0; g_regDetail="";
+   if(!g_eng[0].on || g_eng[0].n<50) return;
+   int rg=g_eng[0].regime;
+   int tr=g_eng[0].trend, mj=g_eng[0].mjTrend;
+   double px=g_eng[0].r[g_eng[0].n-1].close;
+   if(rg==RG_NEWS) { g_regBits=RG_D_NEWS; }
+   else if(rg==RG_TRENDING)
+      g_regBits=((tr!=0 && mj==tr) ? RG_D_STRONG : RG_D_WEAK);
+   else if(rg==RG_EXPANSION || rg==RG_HIGHVOL) { g_regBits=RG_D_EXPAND; }
+   else if(rg==RG_RANGING || rg==RG_COMPRESSION || rg==RG_LOWVOL)
+   {
+      if(g_eng[0].rangeOK && g_eng[0].rangeHi>g_eng[0].rangeLo)
+      {
+         double pos=(px-g_eng[0].rangeLo)/(g_eng[0].rangeHi-g_eng[0].rangeLo);
+         if(pos<=1.0/3.0)      g_regBits=RG_D_ACCUM;
+         else if(pos>=2.0/3.0) g_regBits=RG_D_DISTRIB;
+         else                  g_regBits=RG_D_RANGE;
+      }
+      else if(g_eng[0].hasProf) g_regBits=(px<g_eng[0].poc)?RG_D_ACCUM:RG_D_DISTRIB;
+      else g_regBits=(rg==RG_COMPRESSION)?RG_D_COMPRESS:RG_D_RANGE;
+   }
+   else { g_regBits=RG_D_TRANS; }
+   g_regDetail=RegimeDetailToken(g_regBits);
+}
 void BuildMap()
 {
    ArrayResize(g_map,0);
@@ -3259,6 +3447,7 @@ void RankAll()
          g_eng[e2].trend!=g_eng[0].trend) conflict=true;
    }
    g_mtfTxt=t+(conflict?"  [TF CONFLICT]":"");
+   UpdateRegimeDetail();
    BuildMap();
    g_usRank=GetMicrosecondCount()-t0;
 }
@@ -3301,9 +3490,100 @@ bool IsConfirmed(const SZone &q,const int i)
    if(q.sweepLink==2 && q.linkBar>=0 && i-q.linkBar<=InpSweepRecency) return true;
    return false;
 }
+//+------------------------------------------------------------------+
+//| v7 phase 4: central evidence-based confirmation                  |
+//| Consumes what the engines already computed - it never re-scores  |
+//| anything and never creates a signal. Gates use existing inputs.  |
+//+------------------------------------------------------------------+
+#define CF_NONE      0
+#define CF_WATCH     1
+#define CF_SETUP     2
+#define CF_CONFIRMED 3
+struct SEvidence
+{
+   int    pos;          // supportive items
+   int    neg;          // opposing items
+   int    failAt;       // index of the first failing gate, -1 = none
+   string why;          // the reason of that gate
+   string posTxt;       // which items are supportive
+   string negTxt;       // which items oppose
+};
+string ConfName(const int st)
+{
+   if(st==CF_CONFIRMED) return "CONFIRMED";
+   if(st==CF_SETUP)     return "SETUP";
+   if(st==CF_WATCH)     return "WATCH";
+   return "NONE";
+}
+// ten independent pieces of evidence, every one of them already measured
+void ConfBuild(SEvidence &ev,const SZone &q,const int i,const double bid)
+{
+   ev.pos=0; ev.neg=0; ev.failAt=-1; ev.why=""; ev.posTxt=""; ev.negTxt="";
+   double a=g_eng[0].atr[i];
+   if(a<=0.0) a=_Point;
+   // 1 structure
+   if(q.choch || q.structSweep) { ev.pos++; ev.posTxt+="struct "; } else ev.negTxt+="noStruct ";
+   // 2 liquidity
+   if(q.sweepLink>=1 || q.faLink || q.stopRun) { ev.pos++; ev.posTxt+="liq "; }
+   else if(q.induce) { ev.neg++; ev.negTxt+="induceOnly "; }
+   else ev.negTxt+="noLiq ";
+   // 3 price action at the zone
+   if(q.lastRej>=0.55) { ev.pos++; ev.posTxt+="pa "; } else ev.negTxt+="noPA ";
+   // 4 momentum / failed continuation
+   if(q.failCont || q.apprExh || q.momD>0.0) { ev.pos++; ev.posTxt+="mom "; } else ev.negTxt+="noMom ";
+   // 5 zone strength
+   if(q.tech>=InpMinTechScore) { ev.pos++; ev.posTxt+="tech "; } else { ev.neg++; ev.negTxt+="weakTech "; }
+   // 6 multi-timeframe
+   if(q.g[GP_G_MTF]>=0.62) { ev.pos++; ev.posTxt+="mtf "; }
+   else if(q.g[GP_G_MTF]>=0.0 && q.g[GP_G_MTF]<=0.38) { ev.neg++; ev.negTxt+="mtfAgainst "; }
+   else ev.negTxt+="mtfNA ";
+   // 7 regime agreement (uses the phase-3 detail, no new threshold)
+   bool regOK=(g_regBits==RG_D_STRONG && g_eng[0].trend==q.dir) ||
+              (g_regBits==RG_D_ACCUM   && q.dir>0) ||
+              (g_regBits==RG_D_DISTRIB && q.dir<0) ||
+              (g_regBits==RG_D_RANGE);
+   bool regBad=(g_regBits==RG_D_STRONG && g_eng[0].trend!=q.dir && g_eng[0].trend!=0) ||
+               (g_regBits==RG_D_ACCUM   && q.dir<0) ||
+               (g_regBits==RG_D_DISTRIB && q.dir>0);
+   if(regOK) { ev.pos++; ev.posTxt+="regime "; }
+   else if(regBad) { ev.neg++; ev.negTxt+="regimeAgainst "; }
+   // 8 volatility
+   if(g_eng[0].regime!=RG_HIGHVOL) { ev.pos++; ev.posTxt+="vol "; } else { ev.neg++; ev.negTxt+="hiVol "; }
+   // 9 data quality
+   if(q.dq<=DQ_C) { ev.pos++; ev.posTxt+="dq "; } else { ev.neg++; ev.negTxt+="lowDQ "; }
+   // 10 opposing context (news + missing groups)
+   if((InpBlockNews && g_newsWindow) || (q.missing&(1<<GP_G_FLOW))!=0) { ev.neg++; ev.negTxt+="context "; }
+   else { ev.pos++; ev.posTxt+="contextOK "; }
+   //--- gates, in the order a trader would check them --------------------
+   if(InpBlockNews && g_newsWindow)                                  { ev.failAt=0; ev.why="USD news window"; return; }
+   if(q.state==ZS_MITIGATED || q.state==ZS_INVALIDATED || q.state==ZS_EXPIRED || q.dead)
+                                                                     { ev.failAt=1; ev.why="zone mitigated/dead"; return; }
+   if(q.tech<InpMinTechScore)                                        { ev.failAt=2; ev.why=StringFormat("zone tech %.0f < %.0f",q.tech,InpMinTechScore); return; }
+   if(q.overall<InpScenMinScore)                                     { ev.failAt=3; ev.why=StringFormat("score %.0f < %.0f",q.overall,InpScenMinScore); return; }
+   if(q.conf<1)                                                      { ev.failAt=4; ev.why="confidence LOW (evidence spread)"; return; }
+   if(!IsConfirmed(q,i))                                             { ev.failAt=5; ev.why="waiting for the confirmation leg"; return; }
+   double dz=(q.dir>0)?(bid-q.top):(q.bot-bid);
+   if(MathAbs(dz)>InpScenMaxDistAtr*a)                               { ev.failAt=6; ev.why=StringFormat("price %.1f ATR away",MathAbs(dz)/a); return; }
+   double opp=0.0;
+   if(OpposingEdge(q,opp))
+   {
+      double room=(q.dir>0)?(opp-q.top):(q.bot-opp);
+      double risk=(q.top-q.bot)+0.2*a;
+      if(risk>0.0 && room/risk<InpMinRR)                             { ev.failAt=7; ev.why=StringFormat("room %.1fR < %.1fR",room/risk,InpMinRR); return; }
+   }
+}
+int ConfStateOf(const int scnState,const SEvidence &ev)
+{
+   if(scnState==SCN_BUY || scnState==SCN_SELL) return CF_CONFIRMED;
+   if(ev.failAt<0 || ev.failAt>=5) return CF_SETUP;   // only the trigger/price/room is missing
+   if(ev.failAt>=2)                return CF_WATCH;   // strength/score still missing
+   return CF_NONE;                                    // blocked by context or a dead zone
+}
 void ComputeScenario(const double bid)
 {
    ScenInit(g_sc);
+   g_confState=0; g_confPos=0; g_confNeg=0;
+   g_confWhy=""; g_confPosTxt=""; g_confNegTxt="";
    int i=g_eng[0].n-1;
    if(i<10 || g_nRank==0) return;
    double a=g_eng[0].atr[i];
@@ -3386,6 +3666,14 @@ void ComputeScenario(const double bid)
    g_sc.distAtr=dist/a;
    BuildEvidence(g_eng[0].z[pick],g_sc.pros,g_sc.cons);
    g_sc.note=note;
+   // v7 phase 4: the same zone, judged once more by the central evidence layer.
+   // Off by default; it labels the state and names the missing gate, it never
+   // turns a WATCH into a signal and never suppresses an existing one.
+   SEvidence ev;
+   ConfBuild(ev,g_eng[0].z[pick],i,bid);
+   g_confPos=ev.pos; g_confNeg=ev.neg;
+   g_confWhy=ev.why; g_confPosTxt=ev.posTxt; g_confNegTxt=ev.negTxt;
+   g_confState=InpConfEngine?ConfStateOf(state,ev):0;
    if(state==SCN_WATCH)
    {
       string need="";
@@ -4512,6 +4800,38 @@ void PrintStats()
       if(g_eng[0].ssN[s]>0)
          Print(StringFormat("session %-9s | %5d tests | reaction %.1f%%",SessionName(s),g_eng[0].ssN[s],
                100.0*g_eng[0].ssOK[s]/g_eng[0].ssN[s]));
+   // v7 phase 5: the same outcome, split the three ways that were missing
+   int tyTot=0,tyOK=0;
+   for(int t=0;t<8;t++) { tyTot+=g_eng[0].stTyN[t]; tyOK+=g_eng[0].stTyOK[t]; }
+   if(tyTot>0)
+   {
+      Print("setup type     | tests | continuation%");
+      for(int t2=0;t2<8;t2++)
+         if(g_eng[0].stTyN[t2]>0)
+            Print(StringFormat("  %-12s | %5d | %8.1f",SetupTypeName(t2),g_eng[0].stTyN[t2],
+                  100.0*g_eng[0].stTyOK[t2]/(double)g_eng[0].stTyN[t2]));
+   }
+   Print("timeframe | tests | continuation%");
+   for(int e3=0;e3<GP_ENG;e3++)
+   {
+      if(!g_eng[e3].on) continue;
+      int nT=0,nO=0;
+      for(int b2=0;b2<10;b2++) { nT+=g_eng[e3].stN[b2]; nO+=g_eng[e3].stOK[b2]; }
+      if(nT>0)
+         Print(StringFormat("  %-4s    | %5d | %8.1f",TfName(g_eng[e3].tf),nT,100.0*nO/(double)nT));
+   }
+   {
+      int iN=0,iOK=0,oN=0,oOK=0;
+      for(int b3=0;b3<10;b3++)
+      {
+         int o=g_eng[0].stOiN[b3];
+         oN+=o; oOK+=g_eng[0].stOiOK[b3];
+         iN+=g_eng[0].stN[b3]-o; iOK+=g_eng[0].stOK[b3]-g_eng[0].stOiOK[b3];
+      }
+      Print(StringFormat("sample | in-sample %d tests %.1f%% | out-of-sample %d tests %.1f%% (cutoff %s)",
+            iN,(iN>0)?100.0*iOK/(double)iN:0.0,oN,(oN>0)?100.0*oOK/(double)oN:0.0,
+            (g_eng[0].oosT>0)?TimeToString(g_eng[0].oosT,TIME_DATE|TIME_MINUTES):"n/a"));
+   }
    for(int e=0;e<GP_ENG;e++)
       Print(StringFormat("engine %d %s | on=%s loaded=%s bars=%d zones=%d events=%d",e,TfName(g_eng[e].tf),
             g_eng[e].on?"yes":"no",g_eng[e].loaded?"yes":"no",g_eng[e].n,g_eng[e].nz,g_eng[e].nev));
@@ -4980,14 +5300,72 @@ string PickNeed(const SPick &p)
       return StringFormat("confirmed: wait for a closed M5 trigger (break + engulf/pin) | invalid %s",Pz(inval));
    return StringFormat("confirmed - watch the trigger | invalid %s",Pz(inval));
 }
+// v7 phase 1: momentum change and failed continuation of the picked zone.
+// Empty string when the chart timeframe cannot measure flow (DQ_E), so the row
+// never claims evidence it does not have.
+// v7 phase 2: one line that answers "where is the liquidity and which kind".
+// Counts only pools that are alive and not yet taken, inside InpMapRangeAtr.
+string LiquidityLine()
+{
+   int n0=g_eng[0].n;
+   if(n0<2) return "";
+   int i=n0-1;
+   double a=g_eng[0].atr[i];
+   if(a<=0.0) a=_Point;
+   double px=SymbolInfoDouble(_Symbol,SYMBOL_BID);
+   if(px<=0.0) px=g_eng[0].r[i].close;
+   double rng=InpMapRangeAtr*a;
+   int extC=0,intC=0;
+   double up=0.0,dn=0.0;
+   for(int k=0;k<g_eng[0].nlv;k++)
+   {
+      if(!g_eng[0].lv[k].active || g_eng[0].lv[k].state!=0) continue;
+      double p=g_eng[0].lv[k].price;
+      if(MathAbs(p-px)>rng) continue;
+      if(g_eng[0].lv[k].scope==1) intC++; else extC++;
+      if(p>px && (up<=0.0 || p<up)) up=p;
+      if(p<px && (dn<=0.0 || p>dn)) dn=p;
+   }
+   string s=StringFormat("LIQ ext %d int %d | next above %s below %s",
+                         extC,intC,(up>0.0)?Pz(up):"-",(dn>0.0)?Pz(dn):"-");
+   if(g_focusEng>=0 && g_pickCount[g_focusEng]>0)
+   {
+      SPick p=g_pick[g_focusEng*CP_SLOTS];
+      if(p.k>=0 && p.k<g_eng[p.eng].nz)
+      {
+         SZone z=g_eng[p.eng].z[p.k];
+         if(z.induce)  s+=StringFormat(" | induce %s",Pz(z.inducePx));
+         if(z.stopRun) s+=" | stop-run";
+      }
+   }
+   return s;
+}
+string PickMomentum(const SPick &p)
+{
+   if(p.eng<0 || p.eng>=GP_ENG) return "";
+   if(p.k<0 || p.k>=g_eng[p.eng].nz) return "";
+   SZone z=g_eng[p.eng].z[p.k];
+   string s="";
+   if(z.momD>-1.0) s+=StringFormat("mom %+.2f",z.momD);
+   if(z.failCont)  s+=(StringLen(s)>0)?" FAILCONT":"FAILCONT";
+   return s;
+}
 string PickTip(const SPick &p)
 {
    double rn=0.0,ra=0.0; bool ok=false;
    string pat=PickPattern(p,rn,ra,ok);
-   return StringFormat("%s %s #%d | %s-%s | P %.0f | %s | touches %d continuation %d | dist %.1f ATR | twins %d | pattern %s rej %.2f",
+   string mom=PickMomentum(p);
+   if(p.eng>=0 && p.eng<GP_ENG && p.k>=0 && p.k<g_eng[p.eng].nz)
+   {
+      SZone zq=g_eng[p.eng].z[p.k];
+      if(zq.induce)  mom+=(StringLen(mom)>0)?" induce":"induce";
+      if(zq.stopRun) mom+=(StringLen(mom)>0)?" stop-run":"stop-run";
+   }
+   return StringFormat("%s %s #%d | %s-%s | P %.0f | %s | touches %d continuation %d | dist %.1f ATR | twins %d | pattern %s rej %.2f%s",
                        TfName(g_eng[p.eng].tf),(p.dir>0)?"DEMAND":"SUPPLY",p.rank,
                        Pz(p.bot),Pz(p.top),p.prob,StateShort(p.state),p.touches,p.reactions,
-                       p.distAtr,p.mergedCnt,(StringLen(pat)>0)?pat:"-",rn);
+                       p.distAtr,p.mergedCnt,(StringLen(pat)>0)?pat:"-",rn,
+                       (StringLen(mom)>0)?" | "+mom:"");
 }
 // Two picks that cover the same price from different timeframes are only
 // suppressed when they are the same size (a true duplicate). A small zone
@@ -5227,6 +5605,33 @@ void RenderPicks()
 //------------------------------------------------------------------+
 //| The panel: one block, max CP_ROWS lines, nothing overlaps.       |
 //------------------------------------------------------------------+
+// v7 phase 6: "latest structure event" was only in the CCanvas dashboard. The
+// clean panel now names it with its age so the reader can judge freshness.
+string LastStructureText()
+{
+   int n=g_eng[0].nev, i=g_eng[0].n-1;
+   if(n<=0 || i<0) return "";
+   int best=-1;
+   for(int k=0;k<n;k++)
+   {
+      if(g_eng[0].ev[k].bar>i || g_eng[0].ev[k].bar<0) continue;
+      if(best<0) { best=k; continue; }
+      if(g_eng[0].ev[k].bar>g_eng[0].ev[best].bar) best=k;
+      else if(g_eng[0].ev[k].bar==g_eng[0].ev[best].bar &&
+              g_eng[0].ev[k].major>g_eng[0].ev[best].major) best=k;
+   }
+   if(best<0) return "";
+   int age=i-g_eng[0].ev[best].bar;
+   return StringFormat("STRUCT %s %s | %d bars ago",
+                       EvtName(g_eng[0].ev[best]),
+                       (g_eng[0].ev[best].dir>0)?"UP":"DOWN",age);
+}
+color CF_DIMCLR()
+{
+   if(g_confState==CF_CONFIRMED) return CP_GOLD;
+   if(g_confState==CF_SETUP)     return CP_TXT;
+   return CP_DIM;
+}
 void CleanRow(int &ln,const string s,const color c)
 {
    if(ln<0 || ln>=CP_ROWS) return;
@@ -5301,7 +5706,7 @@ void RenderCleanPanel()
    if(px<=0.0) px=g_eng[0].r[i].close;
    int sess=SessionId(TimeTradeServer());
    int ln=0;
-   CleanRow(ln,StringFormat("GOLD POI v6 | %s %s | %s | ATR %s | spread %d (%.2f)",
+   CleanRow(ln,StringFormat("GOLD POI v7 | %s %s | %s | ATR %s | spread %d (%.2f)",
             _Symbol,TfName(g_eng[0].tf),SessionName(sess),Pz(a),
             (int)SymbolInfoInteger(_Symbol,SYMBOL_SPREAD),SpreadPrice()),CP_TXT);
    CleanRow(ln,"TOP-2 PER TIMEFRAME  P = confluence weight 0-100 (heuristic, not a hit rate)  D=demand S=supply",CP_DIM);
@@ -5366,14 +5771,27 @@ void RenderCleanPanel()
       double rn=0.0,ra=0.0; bool sideOK=false;
       string pat=PickPattern(pp,rn,ra,sideOK);
       string sideTxt=(StringLen(pat)==0)?"zone not tested yet":(sideOK?"close on the right side":"close still inside the zone");
-      CleanRow(ln,StringFormat("CANDLE %s %s | %s | rej %.2f avg %.2f",
+      string momTxt=PickMomentum(pp);
+      CleanRow(ln,StringFormat("CANDLE %s %s | %s | rej %.2f avg %.2f%s",
                TfName(g_eng[g_focusEng].tf),(StringLen(pat)>0)?pat:"-",sideTxt,
-               rn,ra),sideOK?CP_TXT:CP_DIM);
+               rn,ra,(StringLen(momTxt)>0)?" | "+momTxt:""),sideOK?CP_TXT:CP_DIM);
    }
    if(havePlan)
    {
       string need=PickNeed(g_pick[g_focusEng*CP_SLOTS]);
       if(StringLen(need)>0) CleanRow(ln,"WAIT "+need,CP_DIM);
+   }
+   if(InpConfEngine && g_confState>0)
+   {
+      color sc=CF_DIMCLR();
+      CleanRow(ln,StringFormat("STATE %-9s | EV %d+/%d- | %s",
+               ConfName(g_confState),g_confPos,g_confNeg,g_confPosTxt),sc);
+      if(StringLen(g_confWhy)>0)
+         CleanRow(ln,"REJECT "+g_confWhy,CP_GOLD);
+      else if(StringLen(g_confNegTxt)>0)
+         CleanRow(ln,"AGAINST "+g_confNegTxt,CP_GOLD);
+      string stTxt=LastStructureText();
+      if(StringLen(stTxt)>0) CleanRow(ln,stTxt,CP_DIM);
    }
    // a plan can disagree with the multi-timeframe bias: say it, never hide it
    if(havePlan && MathAbs(g_biasVal)>0.15 && ((g_biasVal>0.0)!=planLong))
@@ -5382,9 +5800,12 @@ void RenderCleanPanel()
    string bias="NEUTRAL";
    if(g_biasVal>0.15) bias="LONG";
    if(g_biasVal<-0.15) bias="SHORT";
-   CleanRow(ln,StringFormat("BIAS %s %+.2f | regime %s | flow %s | macro %s | news %s",
-            PadR(bias,7),g_biasVal,RegimeName(g_eng[0].regime),DqName(g_eng[0].flowClassNow),
+   CleanRow(ln,StringFormat("BIAS %s %+.2f | regime %s(%s) | flow %s | macro %s | news %s",
+            PadR(bias,7),g_biasVal,RegimeName(g_eng[0].regime),
+            (StringLen(g_regDetail)>0)?g_regDetail:"-",DqName(g_eng[0].flowClassNow),
             g_fundAvail?"B":"-",g_newsWindow?"BLOCK":"clear"),CP_TXT);
+   string liqTxt=LiquidityLine();
+   if(StringLen(liqTxt)>0) CleanRow(ln,liqTxt,CP_DIM);
    if(g_focusEng>=0)
    {
       int fe=g_focusEng;
@@ -5393,8 +5814,14 @@ void RenderCleanPanel()
       // "reaction" here means: price moved InpReactAtr x ATR beyond the far edge
       // within InpReactWindow bars after a touch. That is a continuation rate,
       // measured after the move, not a hit probability.
-      CleanRow(ln,StringFormat("HIST %s touches n=%d continuation %.0f%% | blended %.0f%% into P | pick %.1f ms",
-               TfName(g_eng[fe].tf),tN,(tN>0)?100.0*tOK/tN:0.0,InpHistBlend*100.0,(double)g_usPick/1000.0),CP_DIM);
+      int oN2=0,oOK2=0;
+      for(int b4=0;b4<10;b4++) { oN2+=g_eng[fe].stOiN[b4]; oOK2+=g_eng[fe].stOiOK[b4]; }
+      int iN2=tN-oN2, iOK2=tOK-oOK2;
+      CleanRow(ln,StringFormat("HIST %s n=%d cont %.0f%% | IS %d/%d %.0f%% OOS %d/%d %.0f%% | blend %.0f%% | %.0f ms",
+               TfName(g_eng[fe].tf),tN,(tN>0)?100.0*tOK/tN:0.0,
+               iN2,iOK2,(iN2>0)?100.0*iOK2/iN2:0.0,
+               oN2,oOK2,(oN2>0)?100.0*oOK2/oN2:0.0,
+               InpHistBlend*100.0,(double)g_usPick/1000.0),CP_DIM);
    }
    CleanRow(ln,"NOTE P ranks confluence; size the risk on the zone, never on P alone.",CP_DIM);
    //--- background: sized from the measured rows, never narrower than them
