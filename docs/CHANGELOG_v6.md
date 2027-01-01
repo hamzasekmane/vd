@@ -1,5 +1,30 @@
 # Changelog — Gold POI
 
+## 6.02 — deep audit: silent series hole, statistics reset, Asia fill-bar look-ahead
+
+Full report: `docs/AUDIT_v601_DEEP.md`.
+
+### Fixed (no signal, threshold or weight was touched)
+- **`ContiguousCount()`** — a short `CopyRates` range is no longer appended as is:
+  only the longest internally contiguous prefix is added and the rest is retried on
+  the next tick. Applied to the zone engines, the Asia model and the trend model
+  (PS / M5 / M15 / H1). A weekend gap sits at the chunk boundary and is not rejected.
+- **Outcome buckets survive the periodic rebuild** — `LoadInitial()` inside
+  `SyncNew()` used to zero `stN/stOK/stMFE/stMAE/stTTR/rgN/rgOK/ssN/ssOK` every
+  ~8000 bars, so the `HIST` row and the `InpHistBlend` term of `ZoneProb` dropped to
+  "no sample" for no market reason. They are saved and restored around the reload.
+- **No win booked on the fill bar** — the favourable extreme of the bar that filled
+  a resting limit may have printed before the touch, so only the adverse side is
+  settled there and the target is evaluated from the next bar (same rule as the
+  existing "both levels in one bar = loss"). IS/OOS numbers are now less optimistic.
+- `#property version` is `6.02` (was `6.00`).
+
+### Reported, not applied (needs your decision)
+- **Asia sell leg pays no spread**: `risk=sl-ent` and `reward=ent-tp` carry no `sp`
+  while the buy leg pays one on entry, so mirrored geometry gives RR 2.1818 for the
+  sell against 1.5362 for the buy, and `InpAsMinRR=1.50` admits sells whose mirror
+  buys are rejected. The two-line patch is in `docs/AUDIT_v601_DEEP.md` §4.
+
 ## 6.01 — trader review: candle patterns at zones, dashboard evidence, fundamentals gate
 
 الشرح الكامل بالعربية في `docs/TRADER_REVIEW_AR.md`.

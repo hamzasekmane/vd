@@ -53,7 +53,7 @@
 //|     IS/OOS stats, CSV logging, chart visuals, panel & alerts.    |
 //+------------------------------------------------------------------+
 #property copyright "GoldPOI v5"
-#property version   "6.00"
+#property version   "6.02"
 #property description "XAUUSD price-behavior engine + top-2 confluence-weighted zones per timeframe (analysis only)."
 #property indicator_chart_window
 #include <Canvas\Canvas.mqh>
@@ -627,6 +627,22 @@ bool IsKill(const datetime t)
 {
    double h=HourGmt(t);
    return InSessionH(h,InpLondonStart,InpLondonEnd) || InSessionH(h,InpNYStart,InpNYEnd);
+}
+// A fetched chunk is appended only as far as it is internally contiguous.
+// If the terminal is still downloading, CopyRates() happily returns a partial
+// range; appending it would leave a hole in the engine's own bar series and
+// every "previous bar" comparison downstream (ATR, pivots, structure,
+// mitigation, i-1 reads) would silently jump across it. The longest
+// contiguous prefix is appended instead and the remainder is retried on the
+// next tick. A weekend/session gap can only ever sit at the chunk boundary,
+// so a normal Monday morning is never rejected.
+int ContiguousCount(const MqlRates &a[],const int n,const int ps)
+{
+   if(n<=0) return 0;
+   if(ps<=0) return n;
+   for(int k=1;k<n;k++)
+      if((long)a[k].time-(long)a[k-1].time!=(long)ps) return k;
+   return n;
 }
 int SessionId(const datetime t)
 {
@@ -1778,8 +1794,30 @@ public:
       ArraySetAsSeries(tmp,false);
       int got=CopyRates(_Symbol,tf,r[n-1].time+1,forming-1,tmp);
       if(got<=0) return 0;
+      got=ContiguousCount(tmp,got,ps);              // never append across a hole
+      if(got<=0) return 0;
       for(int k=0;k<got;k++) OnBar(tmp[k]);
-      if(n>InpHistoryBars*3+500) LoadInitial(InpHistoryBars);
+      if(n>InpHistoryBars*3+500)
+      {
+         // The periodic rebuild reconstructs the series from scratch. The
+         // outcome buckets are the only state that cannot be re-derived from
+         // that replay (a touch whose zone aged out of the loaded window is
+         // gone), so they are carried across the reload instead of being
+         // silently zeroed - otherwise the HIST row and the InpHistBlend term
+         // of ZoneProb drop to "no sample" mid-session and the ranking jumps
+         // for no market reason.
+         int    kN[10],kOK[10],krN[9],krOK[9],ksN[4],ksOK[4];
+         double kMFE[10],kMAE[10],kTTR[10];
+         ArrayCopy(kN,stN);     ArrayCopy(kOK,stOK);
+         ArrayCopy(kMFE,stMFE); ArrayCopy(kMAE,stMAE); ArrayCopy(kTTR,stTTR);
+         ArrayCopy(krN,rgN);    ArrayCopy(krOK,rgOK);
+         ArrayCopy(ksN,ssN);    ArrayCopy(ksOK,ssOK);
+         LoadInitial(InpHistoryBars);
+         ArrayCopy(stN,kN);     ArrayCopy(stOK,kOK);
+         ArrayCopy(stMFE,kMFE); ArrayCopy(stMAE,kMAE); ArrayCopy(stTTR,kTTR);
+         ArrayCopy(rgN,krN);    ArrayCopy(rgOK,krOK);
+         ArrayCopy(ssN,ksN);    ArrayCopy(ssOK,ksOK);
+      }
       BuildProfile();
       return got;
    }
@@ -2513,15 +2551,19 @@ public:
                trades[idx].entryBar=i;
                trades[idx].isOos=(oosCutoff>0 && m5[i].time>=oosCutoff);
                trades[idx].closed=false; trades[idx].outcome=0; trades[idx].rResult=0.0; trades[idx].closeTime=0;
-               // Evaluate both exits on the entry bar. If both are touched,
-               // the unknown intrabar sequence is conservatively recorded as a loss.
+               // On the fill bar the intrabar order is unknown: the bar's
+               // favourable extreme may have printed *before* the retest that
+               // filled the resting limit. Booking that extreme as a win would
+               // use information the model did not have, so only the adverse
+               // side is settled here and the target is evaluated from the next
+               // bar on. This is the same "unknown sequence = loss" convention
+               // already used when both levels are inside one bar.
                bool entryHitSL=(d>0)?(lo<=st.sl):(hi+st.spreadCost>=st.sl);
-               bool entryHitTP=(d>0)?(hi>=st.tp):(lo+st.spreadCost<=st.tp);
-               if(entryHitSL || entryHitTP)
+               if(entryHitSL)
                {
                   trades[idx].closed=true;
-                  trades[idx].outcome=(entryHitTP && !entryHitSL)?1:-1;
-                  trades[idx].rResult=(entryHitTP && !entryHitSL)?trades[idx].rr:-1.0;
+                  trades[idx].outcome=-1;
+                  trades[idx].rResult=-1.0;
                   trades[idx].closeTime=m5[i].time;
                }
                nTrades++;
@@ -2711,6 +2753,9 @@ public:
       if(formM5<=0 || formM5<=m5[nm5-1].time) return 0;
       int gm=CopyRates(_Symbol,PERIOD_M5,m5[nm5-1].time+1,formM5-1,addM5);
       if(gm<=0) return 0;
+      gm=ContiguousCount(addM5,gm,300);            // no replay across a hole
+      if(gm<=0) return 0;
+      gh=ContiguousCount(addH1,gh,3600);
       int ph=0;
       for(int m=0;m<gm;m++)
       {
@@ -3078,9 +3123,13 @@ public:
       ArraySetAsSeries(a5,false); ArraySetAsSeries(a15,false); ArraySetAsSeries(a60,false);
       int n5=CopyRates(_Symbol,PERIOD_M5,m5.r[m5.n-1].time+1,f5-1,a5);
       if(n5<=0) return false;
+      n5=ContiguousCount(a5,n5,300);               // no replay across a hole
+      if(n5<=0) return false;
       int n15=0,n60=0;
       if(iTime(_Symbol,PERIOD_M15,1)>m15.r[m15.n-1].time) n15=CopyRates(_Symbol,PERIOD_M15,m15.r[m15.n-1].time+1,f15-1,a15);
       if(iTime(_Symbol,PERIOD_H1,1)>h1.r[h1.n-1].time)    n60=CopyRates(_Symbol,PERIOD_H1,h1.r[h1.n-1].time+1,f60-1,a60);
+      if(n15>0) n15=ContiguousCount(a15,n15,900);
+      if(n60>0) n60=ContiguousCount(a60,n60,3600);
       // A failed higher-timeframe copy must not let M5 advance on stale context.
       // Retry the complete sync on the next timer tick.
       if(n15<0 || n60<0) return false;
