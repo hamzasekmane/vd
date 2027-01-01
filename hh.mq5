@@ -4308,6 +4308,23 @@ void GuideAlert(const double bid)
    SendAlert(StringFormat("%s price in %s waiting zone (%s) %s-%s | wait for M5 trigger | invalid %s",
              _Symbol,(g_gd.side>0)?"BUY":"SELL",g_gd.src,Px(g_gd.bot),Px(g_gd.top),Px(g_gd.inval)));
 }
+// A scenario can only be announced while the market data that produced it is
+// still current. After a weekend, a holiday or a long disconnect the newest
+// closed bar is old, but the zone/confirmation logic measures freshness in
+// bars; without this gate the first check after the gap would announce a
+// scenario that belongs to Friday.
+bool AlertDataFresh()
+{
+   int i=g_eng[0].n-1;
+   if(i<1) return false;
+   int ps=g_eng[0].ps;
+   if(ps<=0) return true;
+   datetime now=TimeTradeServer();
+   datetime lastBar=g_eng[0].r[i].time;
+   if(now<=0 || lastBar<=0) return true;
+   if(now<lastBar) return true;                    // server clock slightly behind
+   return (now-lastBar)<=(datetime)(2*ps+60);
+}
 void CheckAlerts(const double bid)
 {
    if(!g_ready) return;
@@ -4327,6 +4344,7 @@ void CheckAlerts(const double bid)
    GuideAlert(bid);
    if(!InpAlerts) return;
    if(InpPauseAlertsNews && g_newsWindow) return;
+   if(!AlertDataFresh()) return;                   // no catch-up announcements
    int i=g_eng[0].n-1;
    if(i<10) return;
    if(g_sc.state==SCN_BUY || g_sc.state==SCN_SELL)
@@ -5513,17 +5531,23 @@ int OnCalculate(const int rates_total,const int prev_calculated,
    if(rates_total<200) return 0;
    ArraySetAsSeries(time,false);
    bool reset=(prev_calculated<=0 || prev_calculated>rates_total);
+   datetime bt=time[rates_total-1];
    if(reset)
    {
       ClearAllBuffers();
-      g_ready=false;
-      g_lastBarTime=0;
+      // A scroll back or a history download calls us with prev_calculated=0.
+      // The analysis is still valid as long as no *new closed bar* appeared:
+      // rebuilding four engines, the Asia model and the trend model for an
+      // unchanged series only costs a freeze and re-creates every object.
+      datetime lastClosed=(rates_total>=2)?time[rates_total-2]:0;
+      bool sameSeries=(g_ready && g_eng[0].n>1 && g_eng[0].r[g_eng[0].n-1].time==lastClosed);
+      if(!sameSeries) { g_ready=false; g_lastBarTime=0; }
+      else            { g_lastBarTime=bt; }        // nothing new: no reload, no re-rank
    }
    else
    {
-      for(int i=prev_calculated-1;i<rates_total;i++) ClearSlot(i);
+      for(int i=prev_calculated;i<rates_total;i++) ClearSlot(i);   // already-published slots stay
    }
-   datetime bt=time[rates_total-1];
    bool newBar=false;
    if(!g_ready)
    {
