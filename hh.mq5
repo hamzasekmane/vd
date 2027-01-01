@@ -54,7 +54,7 @@
 //+------------------------------------------------------------------+
 #property copyright "GoldPOI v5"
 #property version   "6.00"
-#property description "XAUUSD price-behavior engine + top-2 probability zones per timeframe (analysis only)."
+#property description "XAUUSD price-behavior engine + top-2 confluence-weighted zones per timeframe (analysis only)."
 #property indicator_chart_window
 #include <Canvas\Canvas.mqh>
 #property indicator_buffers 16
@@ -303,7 +303,7 @@ input bool   InpGuideAlerts  = true;   // Alert once when price enters the waiti
 input group "=== Diagnostics ==="
 input int    InpPrintStatsEvery = 0;
 input string InpInstanceID    = "A";
-input group "=== v6 clean layer: top-2 probability zones per timeframe ==="
+input group "=== v6 clean layer: top-2 weighted zones per timeframe (P = weight, not a hit rate) ==="
 input bool   InpCleanLayer   = true;    // Clean layer ON (one panel + de-cluttered rail). false = old v5 drawing
 input bool   InpPickEnable   = true;    // Rank zones per timeframe at all
 input int    InpPickPerTf    = 2;       // Zones kept per timeframe (1..3)
@@ -321,9 +321,10 @@ input int    InpRailColW     = 76;      // Rail column width in pixels, per time
 input int    InpCleanX       = 12;      // Panel distance from the left edge
 input int    InpCleanY       = 20;      // Panel distance from the top edge
 input int    InpCleanFont    = 8;       // Panel font size
+input double InpCleanCharW   = 0.0;     // Measured char width override in px (0 = measure with the chart font)
 input int    InpCleanStruct  = 2;       // Major structure lines kept on the chart (0 = none)
 input bool   InpCleanPrevDay = true;    // Keep previous-day high/low lines
-input group "=== v6 clean layer: probability calibration ==="
+input group "=== v6 clean layer: historical blending (own touch history) ==="
 input double InpHistBlend    = 0.30;    // Weight of the engine's own reaction rate inside P (0 = pure model)
 input int    InpHistMinN     = 12;      // Minimum bucket sample before history is blended
 //+------------------------------------------------------------------+
@@ -1269,8 +1270,15 @@ public:
          {
             double wick=(dir<0)?(hi-MathMax(op,cl)):(MathMin(op,cl)-lo);
             double closeQ=(dir<0)?((hi-cl)/range):((cl-lo)/range);
-            lv[li].state=1; lv[li].lastEvent=i;
-            if(wick/range>=InpSweepMinWick && closeQ>=InpSweepMinClose) CreateSweep(li,i);
+            // A level only counts as swept when the penetration was rejected.
+            // Marking it swept on mere penetration left levels that failed the
+            // wick/close test unable to ever register a valid sweep later,
+            // because the st==1 branch only watches for a close beyond.
+            if(wick/range>=InpSweepMinWick && closeQ>=InpSweepMinClose)
+            {
+               lv[li].state=1; lv[li].lastEvent=i;
+               CreateSweep(li,i);
+            }
          }
       }
       else if(st==2)
@@ -4483,15 +4491,25 @@ string StateShort(const int s)
    if(s==ZS_REACTING)    return "REACT";
    return "-";
 }
+// OBJ_LABEL takes OBJPROP_FONTSIZE in points, so the measuring font must use
+// the same convention (positive = 1/10 point). With the pixel convention the
+// estimate came out ~25% narrow on a scaled display, which is how a fitted row
+// could still be cut by the panel edge. InpCleanCharW remains as a manual
+// calibration for setups where the terminal font differs from the measured one.
 void CleanMetrics()
 {
    g_cpCharW=0.0;
-   if(TextSetFont("Consolas",-10*InpCleanFont,0,0))
+   if(InpCleanCharW>0.0)
+   {
+      g_cpCharW=InpCleanCharW;
+      return;
+   }
+   if(TextSetFont("Consolas",10*InpCleanFont,0,0))
    {
       uint w=0,h=0;
       if(TextGetSize("MMMMMMMMMMMMMMMMMMMM",w,h) && w>0) g_cpCharW=(double)w/20.0;
    }
-   if(g_cpCharW<=0.0) g_cpCharW=(double)InpCleanFont*0.72;
+   if(g_cpCharW<=0.0) g_cpCharW=(double)InpCleanFont*0.90;
 }
 //--- text measurement and fitting ------------------------------------+
 // OBJ_LABEL does not wrap: a row wider than the panel is cut by the
@@ -4915,7 +4933,7 @@ void RenderPicks()
    int H=(int)ChartGetInteger(0,CHART_HEIGHT_IN_PIXELS,0);
    if(W<220 || H<160) return;
    if(g_cpCharW<=0.0) CleanMetrics();
-   TextSetFont("Consolas",-10*InpCleanFont,0,0);   // same font as the chips
+   TextSetFont("Consolas",10*InpCleanFont,0,0);    // same font as the chips
    datetime last=g_eng[0].r[n-1].time+g_eng[0].ps;
    datetime end=(datetime)((long)last+(long)g_eng[0].ps*InpExtendBars);
    //--- 1) zone boxes: borders only, rank 1 solid, rank 2 dotted
@@ -5087,7 +5105,7 @@ void RenderCleanPanel()
    if(g_eng[0].n<10) return;
    if(g_cpCharW<=0.0) CleanMetrics();
    // measure with the very font/size the labels are drawn with
-   TextSetFont("Consolas",-10*InpCleanFont,0,0);
+   TextSetFont("Consolas",10*InpCleanFont,0,0);
    int W=(int)ChartGetInteger(0,CHART_WIDTH_IN_PIXELS,0);
    // text budget = from the panel's left inset to the rail, minus the panel
    // padding (2*8) and the 12 px gap that keeps the two apart
@@ -5415,6 +5433,7 @@ bool ValidInputs()
    if(InpPickMergeOv<0.0 || InpPickMergeOv>1.0 || InpPickDupOv<0.0 || InpPickDupOv>1.0) return false;
    if(InpRailColW<40 || InpRailColW>240 || InpCleanX<0 || InpCleanY<0) return false;
    if(InpCleanFont<6 || InpCleanFont>16 || InpCleanStruct<0 || InpCleanStruct>12) return false;
+   if(InpCleanCharW<0.0 || InpCleanCharW>40.0) return false;
    if(InpHistBlend<0.0 || InpHistBlend>1.0 || InpHistMinN<1) return false;
    if(InpMaxDistAtr<0.0 || InpApproachAtr<0.0 || InpImpulseVel<0.0 || InpImpulseEff<0.0 ||
       InpAbsorbVol<0.0 || InpAbsorbRange<0.0 || InpSweepMinWick<0.0 || InpSweepMinWick>1.0 ||
