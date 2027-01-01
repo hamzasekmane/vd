@@ -2110,7 +2110,7 @@ void ScoreZoneFull(SZone &q,const int i)
 class CAsiaSweepModel
 {
 public:
-   datetime csvTime=0;          // last CSV write (throttled)
+   datetime csvTime;            // last CSV write (throttled); set to 0 by Reset()
    bool     loaded;
    MqlRates m5[];
    double   m5Atr[];
