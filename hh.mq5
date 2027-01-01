@@ -4908,11 +4908,34 @@ string PickPattern(const SPick &p,double &rejNow,double &rejAvg,bool &sideOK)
    }
    return "";
 }
+// What the engine is still waiting for, in the engine's own terms: the
+// confirmation rule is IsConfirmed() (a favourable move of InpReactAtr x ATR
+// from the far edge inside InpReactWindow bars, or a confirmed sweep), and the
+// entry rule is the trend engine's closed-bar trigger. Nothing new is added
+// here - the line only says which of those already exists and which is missing.
+string PickNeed(const SPick &p)
+{
+   if(p.eng<0 || p.eng>=GP_ENG) return "";
+   if(p.k<0 || p.k>=g_eng[p.eng].nz) return "";
+   SZone z=g_eng[p.eng].z[p.k];
+   int i=g_eng[p.eng].n-1;
+   double a=g_eng[p.eng].atr[i];
+   if(a<=0.0) a=_Point;
+   bool conf=IsConfirmed(z,i);              // global helper, not a member
+   double edge=(z.dir>0)?z.top:z.bot;
+   double inval=(z.dir>0)?(z.bot-0.2*a):(z.top+0.2*a);
+   if(!conf)
+      return StringFormat("wait: %s %s by %.1f ATR within %d bars, or a confirmed sweep | invalid %s",
+                          (z.dir>0)?"close above":"close below",Pz(edge),InpReactAtr,InpReactWindow,Pz(inval));
+   if(p.state==ZS_TOUCHED || p.state==ZS_APPROACHING)
+      return StringFormat("confirmed: wait for a closed M5 trigger (break + engulf/pin) | invalid %s",Pz(inval));
+   return StringFormat("confirmed - watch the trigger | invalid %s",Pz(inval));
+}
 string PickTip(const SPick &p)
 {
    double rn=0.0,ra=0.0; bool ok=false;
    string pat=PickPattern(p,rn,ra,ok);
-   return StringFormat("%s %s #%d | %s-%s | P %.0f | %s | tests %d react %d | dist %.1f ATR | twins %d | pattern %s rej %.2f",
+   return StringFormat("%s %s #%d | %s-%s | P %.0f | %s | touches %d continuation %d | dist %.1f ATR | twins %d | pattern %s rej %.2f",
                        TfName(g_eng[p.eng].tf),(p.dir>0)?"DEMAND":"SUPPLY",p.rank,
                        Pz(p.bot),Pz(p.top),p.prob,StateShort(p.state),p.touches,p.reactions,
                        p.distAtr,p.mergedCnt,(StringLen(pat)>0)?pat:"-",rn);
@@ -5298,6 +5321,11 @@ void RenderCleanPanel()
                TfName(g_eng[g_focusEng].tf),(StringLen(pat)>0)?pat:"-",sideTxt,
                rn,ra),sideOK?CP_TXT:CP_DIM);
    }
+   if(havePlan)
+   {
+      string need=PickNeed(g_pick[g_focusEng*CP_SLOTS]);
+      if(StringLen(need)>0) CleanRow(ln,"WAIT "+need,CP_DIM);
+   }
    // a plan can disagree with the multi-timeframe bias: say it, never hide it
    if(havePlan && MathAbs(g_biasVal)>0.15 && ((g_biasVal>0.0)!=planLong))
       CleanRow(ln,StringFormat("CONFLICT plan is %s while the multi-timeframe bias is %+.2f - counter-trend, size down",
@@ -5313,7 +5341,10 @@ void RenderCleanPanel()
       int fe=g_focusEng;
       int tN=0,tOK=0;
       for(int b=0;b<10;b++) { tN+=g_eng[fe].stN[b]; tOK+=g_eng[fe].stOK[b]; }
-      CleanRow(ln,StringFormat("HIST %s zone touches n=%d reaction %.0f%% | blended %.0f%% into P | pick %.1f ms",
+      // "reaction" here means: price moved InpReactAtr x ATR beyond the far edge
+      // within InpReactWindow bars after a touch. That is a continuation rate,
+      // measured after the move, not a hit probability.
+      CleanRow(ln,StringFormat("HIST %s touches n=%d continuation %.0f%% | blended %.0f%% into P | pick %.1f ms",
                TfName(g_eng[fe].tf),tN,(tN>0)?100.0*tOK/tN:0.0,InpHistBlend*100.0,(double)g_usPick/1000.0),CP_DIM);
    }
    CleanRow(ln,"NOTE P ranks confluence; size the risk on the zone, never on P alone.",CP_DIM);
