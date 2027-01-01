@@ -380,6 +380,9 @@ struct SZone
    double   snapTech;
    int      snapRegime;
    int      snapSess;
+   double   momD;          // momentum change of the touch bar vs the recent mean, signed for this zone
+   int      momCls;        // data class of the momentum source (DQ_*)
+   bool     failCont;      // the leg INTO this zone lost momentum after touching it
    double   g[GP_NG];
    double   overall;
    double   tech;
@@ -764,6 +767,7 @@ void ZoneInit(SZone &q)
    q.apprKnown=false; q.apprImp=false; q.apprExh=false; q.apprVel=0.0; q.apprEff=0.0;
    q.sweepLink=0; q.linkBar=-1; q.faLink=false; q.cProf=false;
    q.snapTech=0.0; q.snapRegime=0; q.snapSess=0;
+   q.momD=-9.0; q.momCls=DQ_E; q.failCont=false;
    for(int k=0;k<GP_NG;k++) q.g[k]=-1.0;
    q.overall=0.0; q.tech=0.0; q.conf=0; q.dq=DQ_A; q.missing=0; q.flowClass=DQ_E;
 }
@@ -845,6 +849,10 @@ public:
    double    cvd[];
    int       flowFrom;
    int       flowClassNow;
+   double    momRaw;          // -9 = unknown; else flow acceleration of the last bar vs its window
+   int       momCls;
+   bool      exhBuy;          // the sell-off into a demand zone lost momentum
+   bool      exhSell;         // the rally into a supply zone lost momentum
    bool      hasProf;
    double    poc;
    double    vah;
@@ -875,6 +883,7 @@ public:
       curDayKey=-1; dayHi=0.0; dayLo=0.0; lastDow=-1; weekHi=0.0; weekLo=0.0;
       asiaAct=false; asiaHi=0.0; asiaLo=0.0;
       flowFrom=2000000000; flowClassNow=DQ_E;
+      momRaw=-9.0; momCls=DQ_E; exhBuy=false; exhSell=false;
       hasProf=false; poc=0.0; vah=0.0; val=0.0;
       regime=RG_UNKNOWN; atrRatio=1.0; er30=0.0;
       initTotal=0; usBar=0;
@@ -1549,6 +1558,17 @@ public:
          }
       }
       q.g[GP_G_LIQ]=Bound(l,0.0,1.0);
+      // --- v7 phase 1: momentum change and failed continuation -------------
+      // Flow is measured on the chart timeframe only (role 0); on every other
+      // engine the value stays "unknown" instead of being filled with a guess.
+      if(role==0 && momRaw>-1.0)
+      {
+         q.momD=(q.dir>0)?momRaw:-momRaw;         // positive = flow accelerating the zone's way
+         q.momCls=momCls;
+      }
+      else { q.momD=-9.0; q.momCls=DQ_E; }
+      bool ex=(q.dir>0)?exhBuy:exhSell;           // the leg INTO the zone lost momentum
+      q.failCont=(ex && q.touches>0);
    }
    double IntrinsicTech(const SZone &q)
    {
@@ -1695,6 +1715,33 @@ public:
       for(int m=i;m>=lim;m--) if(dcl[m]>worst && dcl[m]<DQ_E) worst=dcl[m];
       flowClassNow=worst;
    }
+   // Momentum CHANGE, not momentum level: the signed delta of the newest bar
+   // against the mean delta of the last InpFlowDivBars bars, normalised by the
+   // larger of the two so it lands in [-1,+1] with no new threshold. On top of
+   // it the existing Exhaust() is evaluated once per bar for both directions so
+   // no zone has to recompute it.
+   void UpdateMomentum(const int i)
+   {
+      exhBuy=false; exhSell=false;
+      if(i>=13) { exhBuy=Exhaust(i,+1); exhSell=Exhaust(i,-1); }
+      momRaw=-9.0; momCls=DQ_E;
+      int W=InpFlowDivBars;
+      if(W<2 || i<W+1) return;
+      if(dcl[i]>=DQ_E) return;
+      double acc=0.0;
+      int ok=0;
+      for(int k=i-W;k<=i-1;k++)
+      {
+         if(dcl[k]>=DQ_E) continue;
+         acc+=dlt[k]; ok++;
+      }
+      if(ok<3) return;
+      double base=acc/(double)ok;
+      double now=dlt[i];
+      double scale=MathMax(MathMax(MathAbs(base),MathAbs(now)),1e-10);
+      momRaw=Bound((now-base)/scale,-1.0,1.0);
+      momCls=dcl[i];
+   }
    void UpdateRegime(const int i)
    {
       atrRatio=(sTR>0.0)?fTR/sTR:1.0;
@@ -1720,6 +1767,7 @@ public:
          for(int k=0;k<nlv;k++) StepLevel(k,i);
          StepSweeps(i);
          if(role==0) ComputeFlow(i);
+         if(role==0) UpdateMomentum(i);
          UpdateRegime(i);
          for(int k2=0;k2<nz;k2++) UpdateZone(z[k2],i);
       }
@@ -4980,14 +5028,29 @@ string PickNeed(const SPick &p)
       return StringFormat("confirmed: wait for a closed M5 trigger (break + engulf/pin) | invalid %s",Pz(inval));
    return StringFormat("confirmed - watch the trigger | invalid %s",Pz(inval));
 }
+// v7 phase 1: momentum change and failed continuation of the picked zone.
+// Empty string when the chart timeframe cannot measure flow (DQ_E), so the row
+// never claims evidence it does not have.
+string PickMomentum(const SPick &p)
+{
+   if(p.eng<0 || p.eng>=GP_ENG) return "";
+   if(p.k<0 || p.k>=g_eng[p.eng].nz) return "";
+   SZone z=g_eng[p.eng].z[p.k];
+   string s="";
+   if(z.momD>-1.0) s+=StringFormat("mom %+.2f",z.momD);
+   if(z.failCont)  s+=(StringLen(s)>0)?" FAILCONT":"FAILCONT";
+   return s;
+}
 string PickTip(const SPick &p)
 {
    double rn=0.0,ra=0.0; bool ok=false;
    string pat=PickPattern(p,rn,ra,ok);
-   return StringFormat("%s %s #%d | %s-%s | P %.0f | %s | touches %d continuation %d | dist %.1f ATR | twins %d | pattern %s rej %.2f",
+   string mom=PickMomentum(p);
+   return StringFormat("%s %s #%d | %s-%s | P %.0f | %s | touches %d continuation %d | dist %.1f ATR | twins %d | pattern %s rej %.2f%s",
                        TfName(g_eng[p.eng].tf),(p.dir>0)?"DEMAND":"SUPPLY",p.rank,
                        Pz(p.bot),Pz(p.top),p.prob,StateShort(p.state),p.touches,p.reactions,
-                       p.distAtr,p.mergedCnt,(StringLen(pat)>0)?pat:"-",rn);
+                       p.distAtr,p.mergedCnt,(StringLen(pat)>0)?pat:"-",rn,
+                       (StringLen(mom)>0)?" | "+mom:"");
 }
 // Two picks that cover the same price from different timeframes are only
 // suppressed when they are the same size (a true duplicate). A small zone
@@ -5366,9 +5429,10 @@ void RenderCleanPanel()
       double rn=0.0,ra=0.0; bool sideOK=false;
       string pat=PickPattern(pp,rn,ra,sideOK);
       string sideTxt=(StringLen(pat)==0)?"zone not tested yet":(sideOK?"close on the right side":"close still inside the zone");
-      CleanRow(ln,StringFormat("CANDLE %s %s | %s | rej %.2f avg %.2f",
+      string momTxt=PickMomentum(pp);
+      CleanRow(ln,StringFormat("CANDLE %s %s | %s | rej %.2f avg %.2f%s",
                TfName(g_eng[g_focusEng].tf),(StringLen(pat)>0)?pat:"-",sideTxt,
-               rn,ra),sideOK?CP_TXT:CP_DIM);
+               rn,ra,(StringLen(momTxt)>0)?" | "+momTxt:""),sideOK?CP_TXT:CP_DIM);
    }
    if(havePlan)
    {
