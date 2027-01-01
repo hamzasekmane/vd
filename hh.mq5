@@ -795,6 +795,31 @@ void ZoneInit(SZone &q)
    for(int k=0;k<GP_NG;k++) q.g[k]=-1.0;
    q.overall=0.0; q.tech=0.0; q.conf=0; q.dq=DQ_A; q.missing=0; q.flowClass=DQ_E;
 }
+// v7 phase 5: one mutually-exclusive label per zone, in the order a trader
+// would read it. It only describes what the zone already is - nothing is
+// recomputed and no threshold is involved.
+int SetupType(const SZone &q)
+{
+   if(q.sweepLink==2 && q.choch) return 0;
+   if(q.sweepLink==2)            return 1;
+   if(q.choch)                   return 2;
+   if(q.faLink)                  return 3;
+   if(q.overlap)                 return 4;
+   if((q.type&GP_TYPE_OB)!=0)    return 5;
+   if((q.type&GP_TYPE_FVG)!=0)   return 6;
+   return 7;
+}
+string SetupTypeName(const int t)
+{
+   if(t==0) return "sweep+choch";
+   if(t==1) return "sweep";
+   if(t==2) return "choch";
+   if(t==3) return "failed-auction";
+   if(t==4) return "OB+FVG";
+   if(t==5) return "OB";
+   if(t==6) return "FVG";
+   return "other";
+}
 void ScenInit(SScen &s)
 {
    s.state=SCN_NONE; s.dir=0; s.zoneId=0; s.originTime=0; s.touches=0; s.top=0.0; s.bot=0.0; s.score=0.0; s.tech=0.0;
@@ -886,6 +911,11 @@ public:
    double    er30;
    int       stN[10];
    int       stOK[10];
+   int       stTyN[8];        // v7 phase 5: setups by type
+   int       stTyOK[8];
+   int       stOiN[10];       // out-of-sample subset of stN/stOK
+   int       stOiOK[10];
+   datetime  oosT;            // OOS cutoff; set once per session, never moves
    double    stMFE[10];
    double    stMAE[10];
    double    stTTR[10];
@@ -912,6 +942,8 @@ public:
       regime=RG_UNKNOWN; atrRatio=1.0; er30=0.0;
       initTotal=0; usBar=0;
       ArrayInitialize(stN,0);   ArrayInitialize(stOK,0);
+      ArrayInitialize(stTyN,0); ArrayInitialize(stTyOK,0);
+      ArrayInitialize(stOiN,0); ArrayInitialize(stOiOK,0);
       ArrayInitialize(stMFE,0.0); ArrayInitialize(stMAE,0.0); ArrayInitialize(stTTR,0.0);
       ArrayInitialize(rgN,0);   ArrayInitialize(rgOK,0);
       ArrayInitialize(ssN,0);   ArrayInitialize(ssOK,0);
@@ -1629,6 +1661,17 @@ public:
       int ss=IMin(3,IMax(0,q.snapSess));
       ssN[ss]++;
       if(q.touchOK) ssOK[ss]++;
+      // v7 phase 5: the same outcome, split by setup type and by sample.
+      // The split is by TIME of birth, never by the order of the loaded bars,
+      // so a reload cannot move a setup from one sample to the other.
+      int ty=SetupType(q);
+      stTyN[ty]++;
+      if(q.touchOK) stTyOK[ty]++;
+      if(oosT>0 && q.originTime>=oosT)
+      {
+         stOiN[b]++;
+         if(q.touchOK) stOiOK[b]++;
+      }
    }
    void FinishEval(SZone &q)
    {
@@ -1866,6 +1909,7 @@ public:
       initTotal=got;
       if(role==0 && InpFlowMode==FLOW_AUTO) flowFrom=IMax(0,got-InpFlowHistoryBars);
       for(int k=0;k<got;k++) OnBar(tmp[k]);
+      if(oosT<=0 && got>=100) oosT=r[(int)(got*0.70)].time;   // fixed for the session
       BuildProfile();
       loaded=true;
       return true;
@@ -1892,16 +1936,23 @@ public:
          // of ZoneProb drop to "no sample" mid-session and the ranking jumps
          // for no market reason.
          int    kN[10],kOK[10],krN[9],krOK[9],ksN[4],ksOK[4];
+         int    ktyN[8],ktyOK[8],koiN[10],koiOK[10];
+         datetime kOos=oosT;
          double kMFE[10],kMAE[10],kTTR[10];
          ArrayCopy(kN,stN);     ArrayCopy(kOK,stOK);
          ArrayCopy(kMFE,stMFE); ArrayCopy(kMAE,stMAE); ArrayCopy(kTTR,stTTR);
          ArrayCopy(krN,rgN);    ArrayCopy(krOK,rgOK);
          ArrayCopy(ksN,ssN);    ArrayCopy(ksOK,ssOK);
+         ArrayCopy(ktyN,stTyN); ArrayCopy(ktyOK,stTyOK);
+         ArrayCopy(koiN,stOiN); ArrayCopy(koiOK,stOiOK);
          LoadInitial(InpHistoryBars);
          ArrayCopy(stN,kN);     ArrayCopy(stOK,kOK);
          ArrayCopy(stMFE,kMFE); ArrayCopy(stMAE,kMAE); ArrayCopy(stTTR,kTTR);
          ArrayCopy(rgN,krN);    ArrayCopy(rgOK,krOK);
          ArrayCopy(ssN,ksN);    ArrayCopy(ssOK,ksOK);
+         ArrayCopy(stTyN,ktyN); ArrayCopy(stTyOK,ktyOK);
+         ArrayCopy(stOiN,koiN); ArrayCopy(stOiOK,koiOK);
+         oosT=kOos;                                // the split never moves
       }
       BuildProfile();
       return got;
@@ -4750,6 +4801,38 @@ void PrintStats()
       if(g_eng[0].ssN[s]>0)
          Print(StringFormat("session %-9s | %5d tests | reaction %.1f%%",SessionName(s),g_eng[0].ssN[s],
                100.0*g_eng[0].ssOK[s]/g_eng[0].ssN[s]));
+   // v7 phase 5: the same outcome, split the three ways that were missing
+   int tyTot=0,tyOK=0;
+   for(int t=0;t<8;t++) { tyTot+=g_eng[0].stTyN[t]; tyOK+=g_eng[0].stTyOK[t]; }
+   if(tyTot>0)
+   {
+      Print("setup type     | tests | continuation%");
+      for(int t2=0;t2<8;t2++)
+         if(g_eng[0].stTyN[t2]>0)
+            Print(StringFormat("  %-12s | %5d | %8.1f",SetupTypeName(t2),g_eng[0].stTyN[t2],
+                  100.0*g_eng[0].stTyOK[t2]/(double)g_eng[0].stTyN[t2]));
+   }
+   Print("timeframe | tests | continuation%");
+   for(int e3=0;e3<GP_ENG;e3++)
+   {
+      if(!g_eng[e3].on) continue;
+      int nT=0,nO=0;
+      for(int b2=0;b2<10;b2++) { nT+=g_eng[e3].stN[b2]; nO+=g_eng[e3].stOK[b2]; }
+      if(nT>0)
+         Print(StringFormat("  %-4s    | %5d | %8.1f",TfName(g_eng[e3].tf),nT,100.0*nO/(double)nT));
+   }
+   {
+      int iN=0,iOK=0,oN=0,oOK=0;
+      for(int b3=0;b3<10;b3++)
+      {
+         int o=g_eng[0].stOiN[b3];
+         oN+=o; oOK+=g_eng[0].stOiOK[b3];
+         iN+=g_eng[0].stN[b3]-o; iOK+=g_eng[0].stOK[b3]-g_eng[0].stOiOK[b3];
+      }
+      Print(StringFormat("sample | in-sample %d tests %.1f%% | out-of-sample %d tests %.1f%% (cutoff %s)",
+            iN,(iN>0)?100.0*iOK/(double)iN:0.0,oN,(oN>0)?100.0*oOK/(double)oN:0.0,
+            (g_eng[0].oosT>0)?TimeToString(g_eng[0].oosT,TIME_DATE|TIME_MINUTES):"n/a"));
+   }
    for(int e=0;e<GP_ENG;e++)
       Print(StringFormat("engine %d %s | on=%s loaded=%s bars=%d zones=%d events=%d",e,TfName(g_eng[e].tf),
             g_eng[e].on?"yes":"no",g_eng[e].loaded?"yes":"no",g_eng[e].n,g_eng[e].nz,g_eng[e].nev));
@@ -5706,8 +5789,14 @@ void RenderCleanPanel()
       // "reaction" here means: price moved InpReactAtr x ATR beyond the far edge
       // within InpReactWindow bars after a touch. That is a continuation rate,
       // measured after the move, not a hit probability.
-      CleanRow(ln,StringFormat("HIST %s touches n=%d continuation %.0f%% | blended %.0f%% into P | pick %.1f ms",
-               TfName(g_eng[fe].tf),tN,(tN>0)?100.0*tOK/tN:0.0,InpHistBlend*100.0,(double)g_usPick/1000.0),CP_DIM);
+      int oN2=0,oOK2=0;
+      for(int b4=0;b4<10;b4++) { oN2+=g_eng[fe].stOiN[b4]; oOK2+=g_eng[fe].stOiOK[b4]; }
+      int iN2=tN-oN2, iOK2=tOK-oOK2;
+      CleanRow(ln,StringFormat("HIST %s n=%d cont %.0f%% | IS %d/%d %.0f%% OOS %d/%d %.0f%% | blend %.0f%% | %.0f ms",
+               TfName(g_eng[fe].tf),tN,(tN>0)?100.0*tOK/tN:0.0,
+               iN2,iOK2,(iN2>0)?100.0*iOK2/iN2:0.0,
+               oN2,oOK2,(oN2>0)?100.0*oOK2/oN2:0.0,
+               InpHistBlend*100.0,(double)g_usPick/1000.0),CP_DIM);
    }
    CleanRow(ln,"NOTE P ranks confluence; size the risk on the zone, never on P alone.",CP_DIM);
    //--- background: sized from the measured rows, never narrower than them
