@@ -1849,6 +1849,116 @@ double SpreadPrice()
 {
    return (double)SymbolInfoInteger(_Symbol,SYMBOL_SPREAD)*_Point;
 }
+//+------------------------------------------------------------------+
+//| Cross-timeframe presence map (single implementation)             |
+//| ScoreMTF() has to answer, for every candidate zone and every     |
+//| higher timeframe: "is a live zone of this timeframe covering any  |
+//| part of this price band, and is it same-side or opposite-side?"   |
+//| The v5 code scanned every zone of every timeframe for each        |
+//| candidate: O(candidates x zones) per bar. The same question is    |
+//| now answered by a fixed histogram with inclusive prefix sums,     |
+//| built once per bar: O(1) per query. The answer is exact to one    |
+//| bucket = span/PK_BK ~= maxATR/16 in price (2-3 points on gold at  |
+//| PK_BK=512), far below the smallest detectable zone. Same-side     |
+//| wins over opposite side, exactly like the scan it replaces.       |
+//+------------------------------------------------------------------+
+#define PK_BK 512
+double g_bkUp[];      // [engine*PK_BK+b] live demand zones covering bucket b
+double g_bkDn[];      // [engine*PK_BK+b] live supply zones covering bucket b
+double g_bkPreUp[];   // inclusive prefix sums of g_bkUp
+double g_bkPreDn[];   // inclusive prefix sums of g_bkDn
+double g_bkLo=0.0;
+double g_bkStep=0.0;
+bool   g_bkReady=false;
+
+int BucketOf(const double price)
+{
+   if(!g_bkReady || g_bkStep<=0.0) return -1;
+   double f=(price-g_bkLo)/g_bkStep;
+   if(f<0.0) return -1;                  // below the map
+   int b=(int)MathFloor(f);
+   if(b>=PK_BK) return PK_BK;            // above the map
+   return b;
+}
+// Map a price band onto clipped bucket indices. Returns false when the band
+// lies completely outside the map; a band that merely crosses an edge is
+// clipped, not discarded (a 40-ATR D1 zone must still cover the whole map).
+bool ClampBuckets(const double bot,const double top,int &b0,int &b1)
+{
+   b0=BucketOf(bot);
+   b1=BucketOf(top);
+   if(b1<0 || b0>PK_BK-1) return false;
+   if(b0<0) b0=0;
+   if(b1>PK_BK-1) b1=PK_BK-1;
+   if(b1<b0) { int t=b0; b0=b1; b1=t; }
+   return true;
+}
+bool BkHasDir(const int e,const int dir,const double bot,const double top)
+{
+   if(!g_bkReady) return false;
+   int b0=0,b1=0;
+   if(!ClampBuckets(bot,top,b0,b1)) return false;
+   int o=e*PK_BK;
+   double lo=0.0,hi=0.0;
+   if(dir>0) { lo=(b0>0)?g_bkPreUp[o+b0-1]:0.0; hi=g_bkPreUp[o+b1]; }
+   else      { lo=(b0>0)?g_bkPreDn[o+b0-1]:0.0; hi=g_bkPreDn[o+b1]; }
+   return (hi-lo)>0.0;
+}
+// Rebuild once per bar (cheap: O(total live zones)). Filter matches the
+// original ScoreMTF scan: dead and mitigated zones are ignored.
+void BuildBuckets(const double px)
+{
+   g_bkReady=false;
+   int need=GP_ENG*PK_BK;
+   if(ArraySize(g_bkUp)!=need)    { ArrayResize(g_bkUp,need);    ArrayResize(g_bkDn,need); }
+   if(ArraySize(g_bkPreUp)!=need) { ArrayResize(g_bkPreUp,need); ArrayResize(g_bkPreDn,need); }
+   for(int i=0;i<need;i++) { g_bkUp[i]=0.0; g_bkDn[i]=0.0; g_bkPreUp[i]=0.0; g_bkPreDn[i]=0.0; }
+   // The map has to cover every band a candidate can occupy, plus a margin,
+   // or a far higher-timeframe zone would silently stop counting (v5 scanned
+   // all zones). PK_BK=512 keeps the quantisation ~0.06 ATR, i.e. below any
+   // zone that the detector can produce.
+   double reach=0.0,maxA=0.0;
+   for(int e=0;e<GP_ENG;e++)
+   {
+      if(!g_eng[e].on || g_eng[e].n<50) continue;
+      double a=g_eng[e].atr[g_eng[e].n-1];
+      if(a<=0.0) continue;
+      if(a>maxA) maxA=a;
+      double sc=InpPickMaxDistAtr*a;
+      if(sc>reach) reach=sc;
+   }
+   if(reach<=0.0 || maxA<=0.0 || px<=0.0) return;
+   double span=2.0*(reach+4.0*maxA);
+   g_bkLo=px-span*0.5;
+   g_bkStep=span/(double)PK_BK;
+   if(g_bkStep<=0.0) return;
+   g_bkReady=true;                     // BucketOf() needs this flag
+   for(int e2=0;e2<GP_ENG;e2++)
+   {
+      if(!g_eng[e2].on || g_eng[e2].n<50) continue;
+      for(int k=0;k<g_eng[e2].nz;k++)
+      {
+         if(g_eng[e2].z[k].dead || g_eng[e2].z[k].state==ZS_MITIGATED) continue;
+         int b0=0,b1=0;
+         if(!ClampBuckets(g_eng[e2].z[k].bot,g_eng[e2].z[k].top,b0,b1)) continue;
+         for(int b=b0;b<=b1;b++)
+         {
+            if(g_eng[e2].z[k].dir>0) g_bkUp[e2*PK_BK+b]+=1.0;
+            else                     g_bkDn[e2*PK_BK+b]+=1.0;
+         }
+      }
+   }
+   for(int e3=0;e3<GP_ENG;e3++)
+   {
+      int o=e3*PK_BK;
+      double cu=0.0,cd=0.0;
+      for(int b=0;b<PK_BK;b++)
+      {
+         cu+=g_bkUp[o+b];  cd+=g_bkDn[o+b];
+         g_bkPreUp[o+b]=cu; g_bkPreDn[o+b]=cd;
+      }
+   }
+}
 double ScoreMTF(const SZone &q)
 {
    double sum=0.0,w=0.0;
@@ -1862,13 +1972,24 @@ double ScoreMTF(const SZone &q)
       int mt=g_eng[e].mjTrend;
       if(mt!=0) { sum+=0.7*wt*((mt==q.dir)?1.0:-1.0); w+=0.7*wt; }
       int best=0;
-      for(int k=0;k<g_eng[e].nz;k++)
+      if(g_bkReady)
       {
-         if(g_eng[e].z[k].dead || g_eng[e].z[k].state==ZS_MITIGATED) continue;
-         double ov=MathMin(q.top,g_eng[e].z[k].top)-MathMax(q.bot,g_eng[e].z[k].bot);
-         if(ov<=0.0) continue;
-         if(g_eng[e].z[k].dir==q.dir) { best=1; break; }
-         best=-1;
+         // histogram path: same answer as the scan below, O(1)
+         bool same=BkHasDir(e,q.dir,q.bot,q.top);
+         bool opp =BkHasDir(e,-q.dir,q.bot,q.top);
+         best=same?1:((opp)?-1:0);
+      }
+      else
+      {
+         // fallback: original scan (used before the first BuildBuckets())
+         for(int k=0;k<g_eng[e].nz;k++)
+         {
+            if(g_eng[e].z[k].dead || g_eng[e].z[k].state==ZS_MITIGATED) continue;
+            double ov=MathMin(q.top,g_eng[e].z[k].top)-MathMax(q.bot,g_eng[e].z[k].bot);
+            if(ov<=0.0) continue;
+            if(g_eng[e].z[k].dir==q.dir) { best=1; break; }
+            best=-1;
+         }
       }
       if(best!=0) { sum+=0.8*wt*(double)best; w+=0.8*wt; }
    }
@@ -1981,6 +2102,7 @@ void ScoreZoneFull(SZone &q,const int i)
 class CAsiaSweepModel
 {
 public:
+   datetime csvTime=0;          // last CSV write (throttled)
    bool     loaded;
    MqlRates m5[];
    double   m5Atr[];
@@ -2045,6 +2167,7 @@ public:
       lastRejectReason="None";
       nTrades=0; nextTradeId=1; oosCutoff=0;
       pendingAlert=false; pendingAlertKey=""; pendingAlertMsg="";
+      csvTime=0;
       ResetStats(stIS); ResetStats(stOOS);
       ArrayResize(m5,0); ArrayResize(m5Atr,0); ArrayResize(h1,0); ArrayResize(trades,0);
    }
@@ -2436,6 +2559,11 @@ public:
    void WriteCsv()
    {
       if(StringLen(InpAsCsvFile)==0) return;
+      // the file is a report, not a signal: rewriting it every M5 bar is pure
+      // disk churn. At most once per 5 minutes, and always after a full reload.
+      datetime nowSrv=TimeTradeServer();
+      if(csvTime>0 && nowSrv>csvTime && nowSrv-csvTime<300) return;
+      csvTime=nowSrv;
       int fh=FileOpen(InpAsCsvFile,FILE_WRITE|FILE_CSV|FILE_ANSI,',');
       if(fh==INVALID_HANDLE) return;
       FileWrite(fh,"ID","Sample","Time","Dir","Entry","SL","TP","RR","Spread","Outcome","R_Result","CloseTime");
@@ -2973,6 +3101,8 @@ void RankAll()
    g_nRank=0;
    int i=g_eng[0].n-1;
    if(i<0) return;
+   // one histogram per bar, shared by every ScoreMTF() call below
+   BuildBuckets(g_eng[0].r[i].close);
    g_flowCls=g_eng[0].flowClassNow;
    for(int e=1;e<GP_ENG;e++)
    {
@@ -3365,6 +3495,38 @@ void RenderStatic()
    g_drawnLevels=ls;
    g_usRender=GetMicrosecondCount()-t0;
 }
+// Arrow objects used to accumulate for the whole session (one per signal,
+// forever). Keep the newest `keep` per prefix and delete the rest: the chart
+// stays bounded and nothing analytical depends on those objects.
+void PruneArrows(const string stem,const int keep)
+{
+   int total=ObjectsTotal(0,-1,-1);
+   if(total<=0) return;
+   string pre=g_prefix+stem;
+   string names[];
+   datetime times[];
+   int n=0;
+   for(int i=0;i<total;i++)
+   {
+      string nm=ObjectName(0,i,-1,-1);
+      if(StringLen(nm)<StringLen(pre)) continue;
+      if(StringFind(nm,pre,0)!=0) continue;
+      ArrayResize(names,n+1,64);
+      ArrayResize(times,n+1,64);
+      names[n]=nm;
+      times[n]=(datetime)ObjectGetInteger(0,nm,OBJPROP_TIME,0);
+      n++;
+   }
+   if(n<=keep) return;
+   for(int a=1;a<n;a++)                       // insertion sort, oldest first
+   {
+      string sn=names[a]; datetime st=times[a];
+      int b=a-1;
+      while(b>=0 && times[b]>st) { times[b+1]=times[b]; names[b+1]=names[b]; b--; }
+      times[b+1]=st; names[b+1]=sn;
+   }
+   for(int k=0;k<n-keep;k++) ObjectDelete(0,names[k]);
+}
 void RenderAsiaSweep()
 {
    if(!InpAsEnable || !InpAsDraw || !g_as.loaded || g_eng[0].n<2) return;
@@ -3403,6 +3565,7 @@ void RenderAsiaSweep()
                       g_as.trades[t].id,buy?"BUY":"SELL",Px(g_as.trades[t].entry),
                       Px(g_as.trades[t].sl),Px(g_as.trades[t].tp),g_as.trades[t].rr));
    }
+   PruneArrows("AS_SIG_",200);
 }
 void MarkSignal()
 {
@@ -3425,6 +3588,7 @@ void MarkSignal()
    ObjectSetString(0,nm,OBJPROP_TOOLTIP,StringFormat("%s %s [%s-%s] score %.0f conf %d | invalidation %s",
                    buy?"BUY":"SELL",g_scClosed.kind,Px(g_scClosed.bot),Px(g_scClosed.top),
                    g_scClosed.score,g_scClosed.conf,Px(g_scClosed.inval)));
+   PruneArrows("SIG_",200);
 }
 //--- dashboard -----------------------------------------------------------
 void DashInitMetrics()
@@ -4237,7 +4401,6 @@ const color CP_GOLD   = C'240,192,0';
 const color CP_CYA    = C'88,196,221';
 #define CP_ROWS    24
 #define CP_SLOTS   3
-#define PK_BK      192     // price buckets used for O(1) cross-timeframe overlap tests
 
 struct SPick
 {
@@ -4264,11 +4427,6 @@ struct SPick
    long     id;
 };
 
-double   g_bkUp[];        // flat GP_ENG*PK_BK: higher-TF demand present in this bucket
-double   g_bkDn[];        // flat GP_ENG*PK_BK: higher-TF supply present in this bucket
-double   g_bkLo=0.0;
-double   g_bkStep=0.0;
-bool     g_bkReady=false;
 SPick    g_pick[];
 int      g_pickCount[GP_ENG];
 int      g_focusEng=-1;
@@ -4277,9 +4435,16 @@ int      g_drawnPicks=0;
 int      g_drawnSk=0;
 int      g_drawnLv=0;
 int      g_railChips=0;
-string   g_cpCache[CP_ROWS];
+int      g_railNeedPx=0;          // widest chip measured on the previous frame
+int      g_cpPanelRight=0;        // right edge of the clean panel (rail stays clear)
+int      g_railLeftDrawn=0;       // leftmost x actually used by the rail (0 = none)
+string   g_cpCache[CP_ROWS];      // what is actually drawn (fitted to the budget)
+string   g_cpRaw[CP_ROWS];        // the logical row, before fitting
+string   g_cpDrawn[CP_ROWS];      // last text pushed into the OBJ_LABEL (skip identical)
+int      g_cpWpx[CP_ROWS];        // measured pixel width of g_cpCache
 color    g_cpClr[CP_ROWS];
 int      g_cpShown=0;
+int      g_cpBudget=0;            // available pixels for one row
 double   g_cpCharW=0.0;
 ulong    g_usPick=0;
 
@@ -4310,6 +4475,32 @@ void CleanMetrics()
    }
    if(g_cpCharW<=0.0) g_cpCharW=(double)InpCleanFont*0.72;
 }
+//--- text measurement and fitting ------------------------------------+
+// OBJ_LABEL does not wrap: a row wider than the panel is cut by the
+// terminal, which is exactly what the v6.00 panel did on a scaled
+// display. Rows are therefore measured with the same font that is drawn
+// and shortened to the available pixel budget before they are stored.
+int CleanTextPx(const string s)
+{
+   uint w=0,h=0;
+   if(TextGetSize(s,w,h) && w>0) return (int)w;
+   return (int)MathRound((double)StringLen(s)*g_cpCharW);
+}
+string CleanFit(const string s,const int maxPx)
+{
+   if(maxPx<=24 || StringLen(s)==0) return s;
+   if(CleanTextPx(s)<=maxPx) return s;
+   int lo=0,hi=StringLen(s);
+   while(lo<hi)
+   {
+      int mid=(lo+hi+1)/2;
+      if(CleanTextPx(StringSubstr(s,0,mid)+"..")<=maxPx) lo=mid; else hi=mid-1;
+   }
+   int n=lo;
+   for(int k=n;k>(n*2)/3 && k>0;k--)
+      if(StringGetCharacter(s,k-1)==' ') { n=k; break; }
+   return StringSubstr(s,0,n)+"..";
+}
 //--- empirical calibration: own zone-touch history per tech bucket ----+
 // Returns -1 when the bucket sample is too small to be used.
 double PickHistRate(CEngine &e,const double tech)
@@ -4324,99 +4515,15 @@ int PickHistN(CEngine &e,const double tech)
    int b=IMin(9,IMax(0,(int)(Bound(tech,0.0,99.9)/10.0)));
    return e.stN[b];
 }
-//--- Cross-timeframe overlap in O(1) ---------------------------------+
-// ScoreMTF() scans every zone of every higher timeframe for each candidate,
-// which is O(zones^2) per new bar. Here the same information is reduced to a
-// coarse price histogram once per bar, then each candidate costs one lookup.
-int BucketOf(const double price)
-{
-   if(!g_bkReady || g_bkStep<=0.0) return -1;
-   int b=(int)MathFloor((price-g_bkLo)/g_bkStep);
-   if(b<0 || b>=PK_BK) return -1;
-   return b;
-}
-void BuildBuckets(const double px)
-{
-   g_bkReady=false;
-   int need=GP_ENG*PK_BK;
-   if(ArraySize(g_bkUp)!=need) { ArrayResize(g_bkUp,need); ArrayResize(g_bkDn,need); }
-   for(int i=0;i<need;i++) { g_bkUp[i]=0.0; g_bkDn[i]=0.0; }
-   double span=0.0;
-   for(int e=0;e<GP_ENG;e++)
-   {
-      if(!g_eng[e].on || g_eng[e].n<50) continue;
-      double a=g_eng[e].atr[g_eng[e].n-1];
-      if(a<=0.0) continue;
-      double s=InpPickMaxDistAtr*a*2.0;
-      if(s>span) span=s;
-   }
-   if(span<=0.0 || px<=0.0) return;
-   g_bkLo=px-span*0.5;
-   g_bkStep=span/(double)PK_BK;
-   if(g_bkStep<=0.0) return;
-   g_bkReady=true;
-   for(int e2=0;e2<GP_ENG;e2++)
-   {
-      if(!g_eng[e2].on || g_eng[e2].n<50) continue;
-      for(int k=0;k<g_eng[e2].nz;k++)
-      {
-         if(g_eng[e2].z[k].dead) continue;
-         if(g_eng[e2].z[k].state==ZS_MITIGATED || g_eng[e2].z[k].state==ZS_INVALIDATED) continue;
-         int b0=BucketOf(g_eng[e2].z[k].bot);
-         int b1=BucketOf(g_eng[e2].z[k].top);
-         if(b0<0 && b1<0) continue;
-         if(b0<0) b0=0;
-         if(b1<0) b1=PK_BK-1;
-         if(b0>PK_BK-1) b0=PK_BK-1;
-         if(b1>PK_BK-1) b1=PK_BK-1;
-         if(b1<b0) { int bt=b0; b0=b1; b1=bt; }
-         for(int b=b0;b<=b1;b++)
-         {
-            if(g_eng[e2].z[k].dir>0) g_bkUp[e2*PK_BK+b]+=1.0;
-            else                     g_bkDn[e2*PK_BK+b]+=1.0;
-         }
-      }
-   }
-}
-// Higher-timeframe agreement for one zone: trend votes + "is there a zone
-// of the same kind / the opposite kind at this price" from the histogram.
-double PickMtf(const int e,const SZone &z)
-{
-   double sum=0.0,w=0.0;
-   for(int k=1;k<GP_ENG;k++)
-   {
-      if(!g_eng[k].on || g_eng[k].n<50) continue;
-      if(g_eng[k].ps<=g_eng[e].ps) continue;
-      double wt=1.0+0.1*(double)k;
-      int tr=g_eng[k].trend;
-      if(tr!=0) { sum+=wt*((tr==z.dir)?1.0:-1.0); w+=wt; }
-      int mt=g_eng[k].mjTrend;
-      if(mt!=0) { sum+=0.7*wt*((mt==z.dir)?1.0:-1.0); w+=0.7*wt; }
-      int b=BucketOf((z.top+z.bot)*0.5);
-      if(b>=0)
-      {
-         bool up=(g_bkUp[k*PK_BK+b]>0.0);
-         bool dn=(g_bkDn[k*PK_BK+b]>0.0);
-         if(up || dn)
-         {
-            double vote=0.0;
-            if(z.dir>0) vote=up?(dn?0.0:1.0):-1.0;
-            else        vote=dn?(up?0.0:1.0):-1.0;
-            sum+=0.8*wt*vote; w+=0.8*wt;
-         }
-      }
-   }
-   return (w<=0.0)?-1.0:Bound(0.5+0.5*sum/w,0.0,1.0);
-}
 // P = weighted confluence of the intrinsic groups + HTF alignment +
 // freshness, penalised by mitigation and by failed tests, then blended
 // with the engine's own observed reaction rate when the sample allows.
-double ZoneProb(CEngine &e,const SZone &z,const int engIdx)
+double ZoneProb(CEngine &e,const SZone &z)
 {
    double ts=(z.g[GP_G_STRUCT]>=0.0)?z.g[GP_G_STRUCT]:0.50;
    double tb=(z.g[GP_G_BEHAV]>=0.0)?z.g[GP_G_BEHAV]:0.50;
    double tl=(z.g[GP_G_LIQ]>=0.0)?z.g[GP_G_LIQ]:0.50;
-   double tm=PickMtf(engIdx,z);
+   double tm=ScoreMTF(z);
    if(tm<0.0) tm=0.50;
    int i=e.n-1;
    double tf=1.0-Bound((double)(i-z.bornBar)/(double)MathMax(1,e.lifeBars),0.0,1.0);
@@ -4451,6 +4558,16 @@ bool RoomTarget(const int dir,const double from,double &tgt)
    }
    return found;
 }
+// One place that decides whether a timeframe participates in the ranking.
+// The panel and the rail both use it, so the dashboard can never show a
+// row for a timeframe the ranking skipped.
+bool PickEnabled(const int e)
+{
+   if(e<0 || e>=GP_ENG) return false;
+   if(!g_eng[e].on || g_eng[e].n<80) return false;
+   if(e>0 && !InpShowHtfZones) return false;
+   return true;
+}
 int FocusEngine()
 {
    int ps=PeriodSeconds(InpPickFocusTf);
@@ -4481,8 +4598,7 @@ void BuildPicks()
    int want=IMin(CP_SLOTS,IMax(1,InpPickPerTf));
    for(int e=0;e<GP_ENG;e++)
    {
-      if(!g_eng[e].on || g_eng[e].n<80) continue;
-      if(e>0 && !InpShowHtfZones) continue;   // same switch as the v5 zone map
+      if(!PickEnabled(e)) continue;           // also honours InpShowHtfZones
       int i=g_eng[e].n-1;
       double px=g_eng[e].r[i].close;
       double a=g_eng[e].atr[i];
@@ -4500,7 +4616,7 @@ void BuildPicks()
          if(dist>InpPickMaxDistAtr*a) continue;
          if(q.dir>0 && px<q.bot-1.0*a) continue;   // price already left the demand far behind
          if(q.dir<0 && px>q.top+1.0*a) continue;   // price already left the supply far behind
-         double p=ZoneProb(g_eng[e],q,e);
+         double p=ZoneProb(g_eng[e],q);
          if(p<InpPickMinProb) continue;
          double dA=MathMax(0.0,dist)/a;
          ArrayResize(cand,nc+1,32);
@@ -4695,7 +4811,7 @@ void PutChip(const int slot,const int x,const int y,const string text,const colo
              const int fs,const int hPx,const string tip)
 {
    if(x<0 || y<0) return;
-   int wPx=(int)MathRound((double)StringLen(text)*g_cpCharW)+10;
+   int wPx=CleanTextPx(text)+10;
    if(wPx<30) wPx=30;
    string bg=g_prefix+"PTB"+IntegerToString(slot);
    if(ObjectFind(0,bg)<0)
@@ -4739,12 +4855,38 @@ void CpLabel(const int idx,const int x,const int y,const string text,const color
       ObjectSetInteger(0,nm,OBJPROP_SELECTABLE,false);
       ObjectSetInteger(0,nm,OBJPROP_HIDDEN,true);
       ObjectSetString(0,nm,OBJPROP_FONT,"Consolas");
+      g_cpDrawn[idx]="";
    }
    ObjectSetInteger(0,nm,OBJPROP_FONTSIZE,fs);
    ObjectSetInteger(0,nm,OBJPROP_XDISTANCE,x);
    ObjectSetInteger(0,nm,OBJPROP_YDISTANCE,y);
-   ObjectSetString(0,nm,OBJPROP_TEXT,text);
+   if(g_cpDrawn[idx]!=text)                 // no spurious object writes on every tick
+   {
+      ObjectSetString(0,nm,OBJPROP_TEXT,text);
+      g_cpDrawn[idx]=text;
+   }
    ObjectSetInteger(0,nm,OBJPROP_COLOR,clr);
+}
+//--- shared panel/rail geometry ---------------------------------------+
+// Both the rail and the panel size themselves from the same three numbers,
+// so neither can be drawn on top of the other at any chart width.
+int RailColWidth()
+{
+   return (g_railNeedPx>InpRailColW)?g_railNeedPx:InpRailColW;
+}
+int RailCols()
+{
+   int nCol=0;
+   for(int e=0;e<GP_ENG;e++) if(g_pickCount[e]>0) nCol++;
+   return nCol;
+}
+int RailLeftEdge()
+{
+   int W=(int)ChartGetInteger(0,CHART_WIDTH_IN_PIXELS,0);
+   if(W<=0) return 0;
+   int cols=RailCols();
+   if(cols<=0) return W-8;
+   return W-8-RailColWidth()*cols;
 }
 void RenderPicks()
 {
@@ -4755,6 +4897,7 @@ void RenderPicks()
    int H=(int)ChartGetInteger(0,CHART_HEIGHT_IN_PIXELS,0);
    if(W<220 || H<160) return;
    if(g_cpCharW<=0.0) CleanMetrics();
+   TextSetFont("Consolas",-10*InpCleanFont,0,0);   // same font as the chips
    datetime last=g_eng[0].r[n-1].time+g_eng[0].ps;
    datetime end=(datetime)((long)last+(long)g_eng[0].ps*InpExtendBars);
    //--- 1) zone boxes: borders only, rank 1 solid, rank 2 dotted
@@ -4784,11 +4927,16 @@ void RenderPicks()
    int minY=(InpRailHeader)?(22+chH+4):24;
    int chip=0;
    int col=0;
+   g_railLeftDrawn=0;
+   int colW=RailColWidth();                        // fits the widest chip
+   int widest=0;
    for(int e=0;e<GP_ENG;e++)
    {
       if(g_pickCount[e]<=0) continue;
-      int xcol=W-8-InpRailColW*(col+1);
+      int xcol=W-8-colW*(col+1);
       if(xcol<70) break;
+      if(g_cpPanelRight>0 && xcol<g_cpPanelRight+8) break;   // never under the panel
+      if(g_railLeftDrawn==0 || xcol<g_railLeftDrawn) g_railLeftDrawn=xcol;
       if(InpRailHeader)
       {
          string hd=TfName(g_eng[e].tf)+((e==g_focusEng)?"*":"");
@@ -4812,6 +4960,7 @@ void RenderPicks()
          if(r3<0 || r3>=g_pickCount[e]) continue;
          SPick p=g_pick[e*CP_SLOTS+r3];
          string txt=StringFormat("%d%s %.0f",r3+1,SideTag(p.dir),p.prob);
+         widest=IMax(widest,CleanTextPx(txt));
          PutChip(chip,xcol,ys[s2],txt,(p.dir>0)?CP_DEM:CP_SUP,fs,chH,PickTip(p));
          chip++;
       }
@@ -4823,6 +4972,7 @@ void RenderPicks()
       ObjectDelete(0,g_prefix+"PTT"+IntegerToString(k2));
    }
    g_railChips=chip;
+   g_railNeedPx=(widest>0)?(widest+16):0;      // used by the next frame
    //--- 3) optional context: last major structure events (lines, no text)
    int sn=0;
    if(InpCleanStruct>0)
@@ -4869,16 +5019,37 @@ void RenderPicks()
 void CleanRow(int &ln,const string s,const color c)
 {
    if(ln<0 || ln>=CP_ROWS) return;
-   g_cpCache[ln]=Clip(s,132);
+   if(g_cpRaw[ln]!=s)
+   {
+      g_cpRaw[ln]=s;
+      g_cpCache[ln]=CleanFit(s,g_cpBudget);
+      g_cpWpx[ln]=CleanTextPx(g_cpCache[ln]);
+   }
    g_cpClr[ln]=c;
    ln++;
 }
-string PickCompact(const SPick &p,const int rank)
+// level 0 = full detail, 1 = no distance/RR, 2 = prices only.
+// The panel picks the first level that fits the available width.
+string PickCompact(const SPick &p,const int rank,const int level)
 {
-   string s=StringFormat("#%d %s %s-%s P%.0f %s d%.1f",rank,SideTag(p.dir),
-                         Pz(p.bot),Pz(p.top),p.prob,StateShort(p.state),p.distAtr);
-   if(p.rr>0.0) s+=StringFormat(" R%.1f",p.rr);
+   if(level>=2) return StringFormat("#%d %s %s-%s",rank,SideTag(p.dir),Pz(p.bot),Pz(p.top));
+   string s=StringFormat("#%d %s %s-%s P%.0f",rank,SideTag(p.dir),Pz(p.bot),Pz(p.top),p.prob);
+   if(level==0)
+   {
+      s+=StringFormat(" %s d%.1f",StateShort(p.state),p.distAtr);
+      if(p.rr>0.0) s+=StringFormat(" R%.1f",p.rr);
+   }
    return s;
+}
+string PickRow(const int e,const int level)
+{
+   string line=PadR(TfName(g_eng[e].tf),4)+" ";
+   for(int r=0;r<g_pickCount[e];r++)
+   {
+      if(r>0) line+=(level>=1)?" | ":"  |  ";
+      line+=PickCompact(g_pick[e*CP_SLOTS+r],r+1,level);
+   }
+   return line;
 }
 string PlanState(const SPick &p,const double px,const double a)
 {
@@ -4897,49 +5068,70 @@ void RenderCleanPanel()
    if(!InpCleanLayer) return;
    if(g_eng[0].n<10) return;
    if(g_cpCharW<=0.0) CleanMetrics();
+   // measure with the very font/size the labels are drawn with
+   TextSetFont("Consolas",-10*InpCleanFont,0,0);
+   int W=(int)ChartGetInteger(0,CHART_WIDTH_IN_PIXELS,0);
+   // text budget = from the panel's left inset to the rail, minus the panel
+   // padding (2*8) and the 12 px gap that keeps the two apart
+   int avail=(W>0)?(RailLeftEdge()-InpCleanX-12-22):900;
+   int capW=(W>0)?(int)((double)W*0.62):900;
+   if(avail>capW) avail=capW;
+   if(avail<240) avail=240;
+   if(avail!=g_cpBudget)                       // chart resized: refit every row
+   {
+      g_cpBudget=avail;
+      for(int k0=0;k0<CP_ROWS;k0++) { g_cpRaw[k0]=""; g_cpWpx[k0]=0; }
+   }
    int i=g_eng[0].n-1;
-   double px=g_eng[0].r[i].close;
    double a=g_eng[0].atr[i];
+   double px=SymbolInfoDouble(_Symbol,SYMBOL_BID);   // display only, never a decision input
+   if(px<=0.0) px=g_eng[0].r[i].close;
    int sess=SessionId(TimeTradeServer());
    int ln=0;
-   CleanRow(ln,StringFormat("GOLD POI v6  |  %s %s  |  %s  |  ATR %s  |  spread %d (%.2f)",
+   CleanRow(ln,StringFormat("GOLD POI v6 | %s %s | %s | ATR %s | spread %d (%.2f)",
             _Symbol,TfName(g_eng[0].tf),SessionName(sess),Pz(a),
             (int)SymbolInfoInteger(_Symbol,SYMBOL_SPREAD),SpreadPrice()),CP_TXT);
-   CleanRow(ln,"TOP-2 PER TIMEFRAME   P = confluence weight 0-100 (heuristic, not a hit rate)   D=demand  S=supply",CP_DIM);
+   CleanRow(ln,"TOP-2 PER TIMEFRAME  P = confluence weight 0-100 (heuristic, not a hit rate)  D=demand S=supply",CP_DIM);
    for(int e=0;e<GP_ENG;e++)
    {
-      if(!g_eng[e].on) continue;
-      string line=PadR(TfName(g_eng[e].tf),4)+" ";
+      if(!PickEnabled(e)) continue;            // same gate as the ranking
       color rc=CP_TXT;
+      string line;
       if(g_pickCount[e]<=0)
       {
-         line+="-- no zone above P"+DoubleToString(InpPickMinProb,0)+" inside "+DoubleToString(InpPickMaxDistAtr,0)+" ATR --";
+         line=PadR(TfName(g_eng[e].tf),4)+" -- no zone above P"+DoubleToString(InpPickMinProb,0)+
+              " inside "+DoubleToString(InpPickMaxDistAtr,0)+" ATR --";
          rc=CP_DIM;
       }
       else
       {
+         // keep the richest row that still fits the available width
+         line=PickRow(e,0);
+         if(CleanTextPx(line)>g_cpBudget)
+         {
+            line=PickRow(e,1);
+            if(CleanTextPx(line)>g_cpBudget) line=PickRow(e,2);
+         }
          int nD=0,nS=0;
          for(int r=0;r<g_pickCount[e];r++)
-         {
-            if(r>0) line+="  |  ";
-            line+=PickCompact(g_pick[e*CP_SLOTS+r],r+1);
-            if(g_pick[e*CP_SLOTS+r].dir>0) nD++; else nS++;
-         }
+         { if(g_pick[e*CP_SLOTS+r].dir>0) nD++; else nS++; }
          rc=(nD>0 && nS>0)?CP_TXT:((nD>0)?CP_DEM:CP_SUP);
       }
       if(e==g_focusEng) rc=(rc==CP_TXT)?CP_GOLD:rc;
       CleanRow(ln,line,rc);
    }
-   CleanRow(ln,"--------------------------------------------------------------------------------",CP_BORDER);
+   CleanRow(ln,"--------------------------------------------------------------------------",CP_BORDER);
+   bool havePlan=false,planLong=false;
    if(g_focusEng>=0 && g_pickCount[g_focusEng]>0)
    {
       SPick p=g_pick[g_focusEng*CP_SLOTS];
       double fa=g_eng[g_focusEng].atr[g_eng[g_focusEng].n-1];
       string tpTxt=(p.tp>0.0)?Pz(p.tp):"2R";
-      CleanRow(ln,StringFormat("PLAN  %s %s %s-%s | SL %s | TP %s | RR %.1f | %s",
-               (p.dir>0)?"BUY ":"SELL",TfName(g_eng[g_focusEng].tf),Pz(p.bot),Pz(p.top),
+      havePlan=true; planLong=(p.dir>0);
+      CleanRow(ln,StringFormat("PLAN %s %s %s-%s | SL %s | TP %s | RR %.1f | %s",
+               planLong?"BUY ":"SELL",TfName(g_eng[g_focusEng].tf),Pz(p.bot),Pz(p.top),
                Pz(p.sl),tpTxt,p.rr,PlanState(p,px,fa)),
-               (p.dir>0)?CP_DEM:CP_SUP);
+               planLong?CP_DEM:CP_SUP);
       if(g_pickCount[g_focusEng]>1)
       {
          SPick q2=g_pick[g_focusEng*CP_SLOTS+1];
@@ -4947,17 +5139,21 @@ void RenderCleanPanel()
          {
             double gap=(p.dir>0)?(q2.bot-p.top):(p.bot-q2.top);
             if(gap>0.0 && fa>0.0 && gap<1.5*fa)
-               CleanRow(ln,StringFormat("RISK  the two edges are only %.1f ATR apart - wait for a sweep, never trade the middle",gap/fa),CP_GOLD);
+               CleanRow(ln,StringFormat("RISK both edges only %.1f ATR apart - wait for a sweep, never trade the middle",gap/fa),CP_GOLD);
             else if(gap<=0.0)
-               CleanRow(ln,"RISK  demand and supply overlap - range, fade the edges only",CP_GOLD);
+               CleanRow(ln,"RISK demand and supply overlap - range, fade the edges only",CP_GOLD);
          }
       }
    }
-   else CleanRow(ln,"PLAN  stand aside - the focus timeframe has no qualified zone",CP_DIM);
+   else CleanRow(ln,"PLAN stand aside - the focus timeframe has no qualified zone",CP_DIM);
+   // a plan can disagree with the multi-timeframe bias: say it, never hide it
+   if(havePlan && MathAbs(g_biasVal)>0.15 && ((g_biasVal>0.0)!=planLong))
+      CleanRow(ln,StringFormat("CONFLICT plan is %s while the multi-timeframe bias is %+.2f - counter-trend, size down",
+               planLong?"LONG":"SHORT",g_biasVal),CP_GOLD);
    string bias="NEUTRAL";
    if(g_biasVal>0.15) bias="LONG";
    if(g_biasVal<-0.15) bias="SHORT";
-   CleanRow(ln,StringFormat("BIAS  %s %+.2f | regime %s | flow %s | macro %s | news %s",
+   CleanRow(ln,StringFormat("BIAS %s %+.2f | regime %s | flow %s | macro %s | news %s",
             PadR(bias,7),g_biasVal,RegimeName(g_eng[0].regime),DqName(g_eng[0].flowClassNow),
             g_fundAvail?"B":"-",g_newsWindow?"BLOCK":"clear"),CP_TXT);
    if(g_focusEng>=0)
@@ -4965,26 +5161,16 @@ void RenderCleanPanel()
       int fe=g_focusEng;
       int tN=0,tOK=0;
       for(int b=0;b<10;b++) { tN+=g_eng[fe].stN[b]; tOK+=g_eng[fe].stOK[b]; }
-      CleanRow(ln,StringFormat("HIST  %s zone touches n=%d reaction %.0f%% | blended %.0f%% into P | pick %.1f ms",
+      CleanRow(ln,StringFormat("HIST %s zone touches n=%d reaction %.0f%% | blended %.0f%% into P | pick %.1f ms",
                TfName(g_eng[fe].tf),tN,(tN>0)?100.0*tOK/tN:0.0,InpHistBlend*100.0,(double)g_usPick/1000.0),CP_DIM);
    }
-   CleanRow(ln,"NOTE  P is a ranking weight from structure/behaviour/liquidity/HTF/freshness - size risk on the zone, not on P.",CP_DIM);
-   int maxLen=20;
-   for(int k=0;k<ln;k++) maxLen=IMax(maxLen,StringLen(g_cpCache[k]));
-   int W=(int)ChartGetInteger(0,CHART_WIDTH_IN_PIXELS,0);
+   CleanRow(ln,"NOTE P ranks confluence; size the risk on the zone, never on P alone.",CP_DIM);
+   //--- background: sized from the measured rows, never narrower than them
+   int maxPx=120;
+   for(int k=0;k<ln;k++) maxPx=IMax(maxPx,g_cpWpx[k]);
    int rowH=InpCleanFont+6;
    if(rowH<12) rowH=12;
-   int bgW=(int)MathRound((double)maxLen*g_cpCharW)+22;
-   int railCols=0;
-   for(int e2=0;e2<GP_ENG;e2++) if(g_pickCount[e2]>0) railCols++;
-   int cap=(W>0)?(int)((double)W*0.56):900;
-   if(W>0 && InpPickEnable)
-   {
-      int railLeft=W-8-InpRailColW*railCols-16-InpCleanX;
-      if(railLeft<cap) cap=railLeft;
-   }
-   if(cap<260) cap=260;
-   if(bgW>cap) bgW=cap;
+   int bgW=maxPx+22;
    if(bgW<260) bgW=260;
    int bgH=ln*rowH+10;
    string bg=g_prefix+"CPBG";
@@ -5007,8 +5193,13 @@ void RenderCleanPanel()
    ObjectSetInteger(0,bg,OBJPROP_COLOR,CP_BORDER);
    for(int k7=0;k7<ln;k7++)
       CpLabel(k7,InpCleanX+8,InpCleanY+5+k7*rowH,g_cpCache[k7],g_cpClr[k7],InpCleanFont);
-   for(int k8=ln;k8<g_cpShown;k8++) ObjectDelete(0,g_prefix+"CP"+IntegerToString(k8));
+   for(int k8=ln;k8<g_cpShown;k8++)
+   {
+      ObjectDelete(0,g_prefix+"CP"+IntegerToString(k8));
+      g_cpDrawn[k8]="";
+   }
    g_cpShown=ln;
+   g_cpPanelRight=InpCleanX+bgW;
 }
 // full=true rebuilds the picks (new bar); full=false only refreshes the panel
 void RenderCleanAll(const bool full)
@@ -5254,7 +5445,9 @@ int OnInit()
    for(int e0=0;e0<GP_ENG;e0++) g_pickCount[e0]=0;
    g_focusEng=-1; g_biasVal=0.0; g_usPick=0;
    g_drawnPicks=0; g_drawnSk=0; g_drawnLv=0; g_railChips=0; g_cpShown=0;
-   for(int k0=0;k0<CP_ROWS;k0++) { g_cpCache[k0]=""; g_cpClr[k0]=clrWhite; }
+   g_railNeedPx=0; g_cpBudget=0; g_cpPanelRight=0; g_railLeftDrawn=0;
+   for(int k0=0;k0<CP_ROWS;k0++)
+   { g_cpCache[k0]=""; g_cpRaw[k0]=""; g_cpDrawn[k0]=""; g_cpWpx[k0]=0; g_cpClr[k0]=clrWhite; }
    CleanMetrics();
    EventSetMillisecondTimer(250);
    return INIT_SUCCEEDED;
